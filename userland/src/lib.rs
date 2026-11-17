@@ -62,5 +62,8 @@ pub async fn run() -> Result<(), Cow<'static, str>> {
     #[cfg(feature = "test_llft")]
     test_llft::run().await;
 
+    #[cfg(feature = "test_dvfs_task")]
+    test_dvfs_task::run().await; // test for per-task frequency
+
     Ok(())
 }
