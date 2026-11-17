@@ -31,6 +31,21 @@ impl Dvfs for RaspiDvfs {
     fn set_cpu_freq(_freq: u64) -> Result<()> {
         Err(Error::NotSupported)
     }
+
+    // Fail fast: the defaults query the firmware before `set_cpu_freq()` fails,
+    // and these run on every task dispatch with interrupts disabled.
+
+    fn set_cpu_freq_clamped(_freq: u64) -> Result<()> {
+        Err(Error::NotSupported)
+    }
+
+    fn set_max_cpu_freq() -> Result<()> {
+        Err(Error::NotSupported)
+    }
+
+    fn set_min_cpu_freq() -> Result<()> {
+        Err(Error::NotSupported)
+    }
     /// Sets the ARM clock, which is shared by all cores. The effect is global.
     unsafe fn set_global_freq(freq: u64) -> Result<()> {
         let hz = u32::try_from(freq).map_err(|_| Error::InvalidArgument)?;

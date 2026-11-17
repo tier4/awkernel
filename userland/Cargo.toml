@@ -94,6 +94,10 @@ optional = true
 path = "../applications/tests/test_llft"
 optional = true
 
+[dependencies.test_dvfs_task]
+path = "../applications/tests/test_dvfs_task"
+optional = true
+
 [features]
 default = []
 perf = ["awkernel/perf", "awkernel_services/perf"]
@@ -134,3 +138,4 @@ test_raspi_dvfs = ["dep:test_raspi_dvfs"]
 test_voluntary_preemption = ["dep:test_voluntary_preemption"]
 test_edf = ["dep:test_edf"]
 test_llft = ["dep:test_llft"]
+test_dvfs_task = ["dep:test_dvfs_task", "awkernel/dvfs"]
