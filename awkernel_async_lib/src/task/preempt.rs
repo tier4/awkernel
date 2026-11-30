@@ -189,14 +189,28 @@ unsafe fn do_preemption() {
     let mut moved_preemption_pending = move_preemption_pending(cpu_id).unwrap();
     next = moved_preemption_pending.pop().unwrap(); // Use latest highest priority task.
 
-    // Start the time quantum of `next` before it becomes visible as the
-    // running task: `next` may resume on its own thread without passing
-    // through `run_main`, and otherwise `run_main` updates the time only
-    // after a new thread has started. A stale time would let
+    // Mark `next` as running before it becomes visible as the running task,
+    // as `Scheduler::get_next()` does. `next` resumes either on its own
+    // thread or on a new thread via `NEXT_TASK`, and neither path passes
+    // through `Scheduler::get_next()`.
+    //
+    // Also start the time quantum of `next` here: `run_main` updates the
+    // time only after a new thread has started, and a stale time would let
     // `invoke_preemption_tick` rotate `next` out before it runs.
     {
         let mut node = MCSNode::new();
         let mut task_info = next.info.lock(&mut node);
+
+        if !matches!(
+            task_info.state,
+            super::State::Terminated | super::State::Panicked
+        ) {
+            if task_info.state == super::State::Preempted {
+                task_info.need_preemption = false;
+            }
+            task_info.state = super::State::Running;
+        }
+
         task_info.update_last_executed();
     }
 
@@ -219,15 +233,7 @@ unsafe fn do_preemption() {
     if let Some(next_thread) = {
         let mut node = MCSNode::new();
         let mut task_info = next.info.lock(&mut node);
-        let next_thread = task_info.take_preempt_context();
-
-        // `next` resumes on its own thread without passing through
-        // `Scheduler::get_next()`, so mark it as running here.
-        if next_thread.is_some() {
-            task_info.state = super::State::Running;
-        }
-
-        next_thread
+        task_info.take_preempt_context()
     } {
         // If the next task is a preempted task, yield to it.
         yield_preempted_and_wake_task(current_task, next_thread);
@@ -247,6 +253,20 @@ unsafe fn do_preemption() {
         } else {
             // failed to create thread.
             log::warn!("failed to create a worker thread.");
+
+            // `next` does not run. `current_task` keeps running on this CPU,
+            // so revert the state of `next` and the running task ID.
+            // `next` had no preemption context, so it was `Runnable`.
+            {
+                let mut node = MCSNode::new();
+                let mut task_info = next.info.lock(&mut node);
+                if task_info.state == super::State::Running {
+                    task_info.state = super::State::Runnable;
+                }
+            }
+
+            set_current_task(cpu_id, current_task_id);
+
             next.scheduler.wake_task(next);
             return;
         };

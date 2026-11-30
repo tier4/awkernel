@@ -117,7 +117,7 @@ impl<O: ClusteredOrdering> Scheduler for ClusteredScheduler<O> {
                     task_info.need_preemption = false;
                 }
                 task_info.state = State::Running;
-                set_current_task(awkernel_lib::cpu::cpu_id(), task.id);
+                set_current_task(cpu_id, task.id);
             }
 
             return Some(task);
