@@ -552,6 +552,7 @@ fn get_next_task() -> Option<Arc<Task>> {
     #[cfg(not(feature = "no_preempt"))]
     {
         if let Some(next) = preempt::get_next_task() {
+            // `do_preemption` has already marked this task as running.
             set_current_task(awkernel_lib::cpu::cpu_id(), next.id);
             return Some(next);
         }
@@ -1417,8 +1418,8 @@ pub fn run_main() {
                     awkernel_lib::heap::TALLOC.use_primary_cpu_id(cpu_id)
                 };
 
-                // This is unnecessary if the task is scheduled by PrioritizedFIFO. This remains for other schedulers.
-                RUNNING[cpu_id].store(task.id, Ordering::Relaxed);
+                // `get_next_task()` has already stored the task ID.
+                debug_assert_eq!(RUNNING[cpu_id].load(Ordering::Relaxed), task.id);
 
                 // Invoke a task.
                 catch_unwind(|| {
