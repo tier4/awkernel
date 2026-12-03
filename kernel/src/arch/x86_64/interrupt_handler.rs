@@ -520,13 +520,6 @@ extern "x86-interrupt" fn preemption(_stack_frame: InterruptStackFrame) {
     #[cfg(feature = "perf")]
     let prev = awkernel_async_lib::task::perf::start_interrupt();
 
-    #[cfg(not(feature = "perf"))]
-    {
-        if awkernel_async_lib::task::get_current_task(cpu_id()).is_none() {
-            return;
-        }
-    }
-
     awkernel_lib::interrupt::eoi(); // End of interrupt.
     awkernel_lib::interrupt::handle_preemption();
 
