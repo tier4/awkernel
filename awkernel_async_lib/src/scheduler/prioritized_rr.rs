@@ -1,19 +1,15 @@
 //! A Priority Based RR scheduler
 
-use core::cmp::max;
-
 use super::{take_head_if, ConditionalNext, Scheduler, SchedulerType, Task};
 use crate::{
     scheduler::{
-        get_next_task_if, get_priority, peek_preemption_pending, push_preemption_pending,
-        GLOBAL_WAKE_GET_MUTEX, PREEMPTION_ENABLED,
+        get_priority, peek_next_task_priority, request_preemption, send_preemption_request,
+        GLOBAL_WAKE_GET_MUTEX,
     },
-    task::{
-        get_current_task, get_task, get_tasks_running, set_current_task, set_need_preemption,
-        State, NUM_TASK_IN_QUEUE,
-    },
+    task::{get_current_task, get_task, set_current_task, PriorityValue, State, NUM_TASK_IN_QUEUE},
 };
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc;
+use awkernel_lib::cpu::num_cpu;
 use awkernel_lib::priority_queue::PriorityQueue;
 use awkernel_lib::sync::mutex::{MCSNode, Mutex};
 use core::sync::atomic::Ordering;
@@ -55,8 +51,10 @@ impl Scheduler for PrioritizedRRScheduler {
         };
 
         let mut node = MCSNode::new();
-        let _guard = GLOBAL_WAKE_GET_MUTEX.lock(&mut node);
-        if !self.invoke_preemption_wake(task.clone()) {
+        let mut state = GLOBAL_WAKE_GET_MUTEX.lock(&mut node);
+
+        // The task always goes to the run queue, so every CPU can take it.
+        {
             let mut node_inner = MCSNode::new();
             let mut data = self.data.lock(&mut node_inner);
             let internal_data = data.get_or_insert_with(PrioritizedRRData::new);
@@ -68,13 +66,20 @@ impl Scheduler for PrioritizedRRScheduler {
                 },
             );
             NUM_TASK_IN_QUEUE.fetch_add(1, Ordering::Relaxed);
-            drop(data);
-
-            // Every enqueue goes through this function, including the re-wakes
-            // that bypass `ArcWake::wake`, so notify the primary CPU here to
-            // wake an idle worker.
-            awkernel_lib::cpu::wake_cpu(0);
         }
+
+        // NOTE(atsushi421): Currently, preemption is requested regardless of the number of idle CPUs.
+        // While this implementation easily prevents priority inversion, it may also cause unnecessary preemption.
+        // Therefore, a more sophisticated implementation will be considered in the future.
+        request_preemption(&mut state, &task, 0..num_cpu());
+
+        // Every enqueue goes through this function, including the re-wakes
+        // that bypass `ArcWake::wake`, so notify the primary CPU here to
+        // wake an idle worker.
+        //
+        // This is done before the mutex is released: releasing it can
+        // preempt the calling task, which would delay the notification.
+        awkernel_lib::cpu::wake_cpu(0);
     }
 
     fn get_next(&self) -> Option<Arc<Task>> {
@@ -117,7 +122,7 @@ impl Scheduler for PrioritizedRRScheduler {
         None
     }
 
-    fn get_next_if(&self, pred: &dyn Fn(&Task) -> bool) -> ConditionalNext {
+    fn get_next_if(&self, pred: &dyn Fn(PriorityValue) -> bool) -> ConditionalNext {
         let mut node = MCSNode::new();
         let mut data = self.data.lock(&mut node);
 
@@ -144,21 +149,34 @@ pub static SCHEDULER: PrioritizedRRScheduler = PrioritizedRRScheduler {
 };
 
 impl PrioritizedRRScheduler {
-    /// Rotate the PrioritizedRR task `task_id` running on `cpu_id` if it has
-    /// used up its time quantum.
+    /// True if `task` has used up its time quantum since it was last
+    /// dispatched.
+    #[cfg(not(feature = "no_preempt"))]
+    pub(super) fn quantum_expired(&self, task: &Task) -> bool {
+        let mut node = MCSNode::new();
+        let info = task.info.lock(&mut node);
+        info.get_last_executed().elapsed() > Duration::from_micros(self.interval)
+    }
+
+    /// Request the rotation of the PrioritizedRR task `task_id` running on
+    /// `cpu_id` if it has used up its time quantum.
     ///
-    /// The next runnable task is dequeued and sent to `cpu_id` only if its
-    /// priority is at least that of the running task: an equal priority is
-    /// the quantum rotation, and a higher priority is a plain preemption.
-    /// A lower-priority task could not preempt the running task anyway, so
-    /// it is left in the run queue to keep its position, and the quantum of
-    /// the running task is restarted instead.
+    /// No task is dequeued here. If the head of the run queues has a
+    /// priority that is at least that of the running task, `cpu_id` is told
+    /// to examine the run queues, and `preempt::do_preemption` on that CPU
+    /// decides: an equal priority is the quantum rotation, which it allows
+    /// because the quantum has expired, and a higher priority is a plain
+    /// preemption. A lower-priority task could not preempt the running task
+    /// anyway, so the quantum of the running task is restarted instead.
     ///
     /// Returns the time after which this function must be called again for
-    /// this CPU, or `None` if a preemption was requested: the preempted task
-    /// is enqueued again, and that wakes the primary CPU.
+    /// this CPU. After a request it is the quantum: the request can be
+    /// overtaken by another CPU that takes the head of the run queues
+    /// first, and then the rotation has to be requested again.
     ///
-    /// This function must be called on the primary CPU.
+    /// This function must be called on the primary CPU. Clustered tasks are
+    /// not visible from there. They have a higher priority than every
+    /// PrioritizedRR task, so their own wake requests the preemption.
     pub fn invoke_preemption_tick(&self, cpu_id: usize, task_id: u32) -> Option<Duration> {
         let current_task = get_task(task_id)?;
         let interval = Duration::from_micros(self.interval);
@@ -173,91 +191,41 @@ impl PrioritizedRRScheduler {
             return Some(interval - elapsed);
         }
 
-        // A task is dequeued only while no preemption is pending on this
-        // CPU: `do_preemption` runs one pending task and re-queues the others
-        // at the tail of their level. The predicate runs under
-        // `GLOBAL_WAKE_GET_MUTEX`, so no wake path can push a pending task
-        // between this check and the dequeue.
-        //
-        // The predicate also checks that `task_id` still runs on `cpu_id`,
-        // and the dequeued task is pushed before the mutex is released. A
-        // worker clears its running task before it takes the mutex in
-        // `get_next_task`, so the idle check in `run_main` sees this push
-        // and the task is never left pending on a sleeping CPU.
-        let requested = get_next_task_if(
-            |next| {
-                get_current_task(cpu_id) == Some(task_id)
-                    && peek_preemption_pending(cpu_id).is_none()
-                    && !current_task.preempts(next)
-            },
-            |next_task| push_preemption_pending(cpu_id, next_task),
-        );
+        // The wake paths and the dequeues hold this mutex, so neither the
+        // head of the run queues nor the claim on `cpu_id` changes below.
+        // A worker stores its running task with the mutex held when it
+        // dequeues one, so `task_id` cannot be dispatched again on `cpu_id`
+        // between the check and the request.
+        let mut node = MCSNode::new();
+        let mut state = GLOBAL_WAKE_GET_MUTEX.lock(&mut node);
 
-        if requested {
-            let preempt_irq = awkernel_lib::interrupt::get_preempt_irq();
-            set_need_preemption(task_id, cpu_id);
-            awkernel_lib::interrupt::send_ipi(preempt_irq, cpu_id as u32);
-            return None;
+        if get_current_task(cpu_id) != Some(task_id) {
+            return Some(interval);
         }
 
-        if peek_preemption_pending(cpu_id).is_some() {
-            // A preemption has already been requested on this CPU, but it
-            // has not been performed yet. Request it again in case the IPI
-            // was not handled.
-            let preempt_irq = awkernel_lib::interrupt::get_preempt_irq();
-            set_need_preemption(task_id, cpu_id);
-            awkernel_lib::interrupt::send_ipi(preempt_irq, cpu_id as u32);
-        } else if get_current_task(cpu_id) == Some(task_id) {
-            // There is no task to rotate with. Restart the quantum so that
-            // the run queues are not examined again on every tick.
-            let mut node = MCSNode::new();
-            let mut info = current_task.info.lock(&mut node);
-            info.update_last_executed();
+        let current_priority = current_task.priority.value();
+
+        match peek_next_task_priority(&state) {
+            Some(head) if head >= current_priority => {
+                let claim = &mut state.claim[cpu_id];
+                *claim = Some(claim.map_or(head, |claimed| claimed.max(head)));
+                send_preemption_request(cpu_id, task_id);
+            }
+            _ if state.claim[cpu_id].is_some() => {
+                // A preemption has already been requested on this CPU, but
+                // it has not been handled yet. Request it again in case the
+                // IPI was not handled.
+                send_preemption_request(cpu_id, task_id);
+            }
+            _ => {
+                // There is no task to rotate with. Restart the quantum so
+                // that the run queues are not examined again on every tick.
+                let mut node = MCSNode::new();
+                let mut info = current_task.info.lock(&mut node);
+                info.update_last_executed();
+            }
         }
 
         Some(interval)
-    }
-
-    fn invoke_preemption_wake(&self, task: Arc<Task>) -> bool {
-        if !PREEMPTION_ENABLED {
-            return false;
-        }
-
-        let tasks_running = get_tasks_running()
-            .into_iter()
-            .filter(|rt| rt.task_id != 0) // Filter out idle CPUs
-            .collect::<Vec<_>>();
-
-        // If the task has already been running, preempt is not required.
-        if tasks_running.is_empty() || tasks_running.iter().any(|rt| rt.task_id == task.id) {
-            return false;
-        }
-
-        let preemption_target = tasks_running
-            .iter()
-            .filter_map(|rt| {
-                get_task(rt.task_id).map(|t| {
-                    let highest_pending = peek_preemption_pending(rt.cpu_id).unwrap_or(t.clone());
-                    (max(t, highest_pending), rt.cpu_id)
-                })
-            })
-            .min()
-            .unwrap();
-
-        let (target_task, target_cpu) = preemption_target;
-        if task.preempts(&target_task) {
-            push_preemption_pending(target_cpu, task);
-            let preempt_irq = awkernel_lib::interrupt::get_preempt_irq();
-            set_need_preemption(target_task.id, target_cpu);
-            awkernel_lib::interrupt::send_ipi(preempt_irq, target_cpu as u32);
-
-            // NOTE(atsushi421): Currently, preemption is requested regardless of the number of idle CPUs.
-            // While this implementation easily prevents priority inversion, it may also cause unnecessary preemption.
-            // Therefore, a more sophisticated implementation will be considered in the future.
-
-            return true;
-        }
-
-        false
     }
 }

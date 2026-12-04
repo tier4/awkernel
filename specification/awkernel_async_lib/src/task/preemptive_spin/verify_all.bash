@@ -1,6 +1,6 @@
 #!/bin/bash
 
-LTLS=(ensure_priority eventually_prerequisites eventually_terminate)
+LTLS=(ensure_priority eventually_prerequisites eventually_terminate runnable_is_queued claim_implies_ipi)
 SCHED_TYPE_PATTERNS=(0 1 2 3)
 
 for sched_type_pattern in ${SCHED_TYPE_PATTERNS[@]}; do
