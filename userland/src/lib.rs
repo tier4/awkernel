@@ -1,13 +1,21 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 
 extern crate alloc;
-extern crate awkernel;
 
 use alloc::borrow::Cow;
 
 pub async fn run() -> Result<(), Cow<'static, str>> {
     awkernel_services::run().await;
+    run_tasks().await
+}
 
+#[cfg(feature = "dvfs")]
+pub async fn run_with_freq(freq: u64) -> Result<(), Cow<'static, str>> {
+    awkernel_services::run_with_freq(freq).await;
+    run_tasks().await
+}
+
+pub async fn run_tasks() -> Result<(), Cow<'static, str>> {
     #[cfg(feature = "autoware")]
     autoware::run().await; // run the autoware application
 
