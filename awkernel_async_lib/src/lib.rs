@@ -47,6 +47,7 @@ pub use futures::select_biased;
 pub use awkernel_lib::{
     cpu::cpu_id,
     delay::{cpu_counter, uptime, uptime_nano},
+    dvfs,
 };
 
 use pubsub::{
@@ -248,6 +249,52 @@ where
             Ok(())
         },
         sched_type,
+    );
+
+    JoinHandle::new(rx)
+}
+
+/// Spawn a detached task with a specific frequency.
+///
+/// # Example
+///
+/// ```
+/// use awkernel_async_lib::{self, scheduler::SchedulerType};
+///
+/// let _ = async {
+///     // Spawn a detached task.
+///     let join_handler = awkernel_async_lib::spawn_with_freq(
+///         "name".into(),
+///         async { /* do something */ },
+///         SchedulerType::PrioritizedFIFO(31), // Scheduler type.
+///         100_000_000, // Frequency in Hz.
+///     ).await;
+///
+///     // Join the task, but it is not necessary.
+///     let result = join_handler.join().await;
+/// };
+/// ```
+#[cfg(feature = "dvfs")]
+pub async fn spawn_with_freq<T>(
+    name: Cow<'static, str>,
+    future: impl Future<Output = T> + 'static + Send,
+    sched_type: SchedulerType,
+    freq: u64,
+) -> JoinHandle<T>
+where
+    T: Sync + Send + 'static,
+{
+    let (tx, rx) = oneshot::channel();
+
+    crate::task::spawn_with_freq(
+        name,
+        async move {
+            let result = future.await;
+            let _ = tx.send(result);
+            Ok(())
+        },
+        sched_type,
+        freq,
     );
 
     JoinHandle::new(rx)
