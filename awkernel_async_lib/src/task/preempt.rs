@@ -1,7 +1,5 @@
 use crate::{
-    scheduler::{
-        move_preemption_pending, peek_preemption_pending, remove_preemption_pending, SchedulerType,
-    },
+    scheduler::{cancel_preemption_request, get_next_task_if, rr_quantum_expired},
     task::{get_current_task, get_task, set_current_task, Task},
 };
 use alloc::{collections::VecDeque, sync::Arc};
@@ -138,96 +136,49 @@ fn push_to_thread_pool(ctx: PtrWorkerThreadContext) {
     pool.push_back(ctx);
 }
 
+/// Handle a preemption request on this CPU.
+///
+/// A request only tells this CPU to examine the run queues again: the task
+/// that caused it is in its run queue, and another CPU may have taken it
+/// already. The head of the run queues is dequeued only if it preempts the
+/// running task now, so a task that does not run here keeps its position in
+/// the queue.
 unsafe fn do_preemption() {
     let cpu_id = awkernel_lib::cpu::cpu_id();
-    let Some(mut next) = peek_preemption_pending(cpu_id) else {
-        return;
-    };
 
     // If there is a running task on this CPU core, preemption will be performed.
-    // Otherwise, this function just returns.
-    let Some(current_task_id) = get_current_task(cpu_id) else {
-        remove_preemption_pending(cpu_id, next.id);
-        next.scheduler.wake_task(next);
+    // Otherwise, `run_main` takes the next task from the run queues by itself.
+    let Some(current_task) = get_current_task(cpu_id).and_then(get_task) else {
+        cancel_preemption_request();
         return;
     };
 
-    {
-        let current_task = get_task(current_task_id).unwrap();
+    let current_task_id = current_task.id;
+    let current_priority = current_task.priority.value();
 
-        // The running task may have changed since the IPI was requested. Only
-        // a strictly higher-priority pending task preempts it; on equal
-        // priority the pending task is re-queued instead (FIFO within a
-        // priority level).
-        //
-        // The one exception is the PrioritizedRR time quantum. Every wake
-        // path requires a strictly higher priority (`Task::preempts`), so a
-        // pending task of equal priority can only come from
-        // `PrioritizedRRScheduler::invoke_preemption_tick`, which pushes the
-        // next runnable task when the quantum of the running task has
-        // expired and that task does not have a lower priority than the
-        // running one. Let it through when the running task
-        // is PrioritizedRR so that the quantum rotates equal-priority tasks.
-        // `PriorityInfo` includes the scheduler priority, and the tick never
-        // pushes a panicked task, so equal priority implies that `next` is a
-        // PrioritizedRR task too.
-        let quantum_rotation = !current_task.preempts(&next)
-            && matches!(
-                current_task.scheduler_name(),
-                SchedulerType::PrioritizedRR(_)
-            );
-
-        if !next.preempts(&current_task) && !quantum_rotation {
-            remove_preemption_pending(cpu_id, next.id);
-            next.scheduler.wake_task(next);
-            return;
-        }
-    }
-
-    // If a new preemption-pending task with the highest priority is pushed from peek_preemption_pending() to here, the subsequent re-wake may cause a infinite loop.
-    // Therefore, we move the preemption-pending tasks to a temporary queue and re-wake from there.
-    let mut moved_preemption_pending = move_preemption_pending(cpu_id).unwrap();
-    next = moved_preemption_pending.pop().unwrap(); // Use latest highest priority task.
-
-    // Mark `next` as running before it becomes visible as the running task,
-    // as `Scheduler::get_next()` does. `next` resumes either on its own
-    // thread or on a new thread via `NEXT_TASK`, and neither path passes
-    // through `Scheduler::get_next()`.
+    // Only a strictly higher-priority task preempts the running task; on
+    // equal priority the queued task waits (FIFO within a priority level).
     //
-    // Also start the time quantum of `next` here: `run_main` updates the
-    // time only after a new thread has started, and a stale time would let
-    // `invoke_preemption_tick` rotate `next` out before it runs.
-    {
-        let mut node = MCSNode::new();
-        let mut task_info = next.info.lock(&mut node);
+    // The one exception is the PrioritizedRR time quantum. When the quantum
+    // of the running task has expired, a task of equal priority takes over
+    // so that the quantum rotates equal-priority tasks. `PriorityInfo`
+    // includes the scheduler priority, and a panicked task is never taken,
+    // so equal priority implies that the queued task is a PrioritizedRR
+    // task too.
+    //
+    // The expiry is judged here and not by the sender of the request, so a
+    // request sent by a wake path rotates the tasks too if the quantum has
+    // expired by now.
+    let quantum_expired = rr_quantum_expired(&current_task);
 
-        if !matches!(
-            task_info.state,
-            super::State::Terminated | super::State::Panicked
-        ) {
-            if task_info.state == super::State::Preempted {
-                task_info.need_preemption = false;
-            }
-            task_info.state = super::State::Running;
-        }
-
-        task_info.update_last_executed();
-    }
-
-    set_current_task(cpu_id, next.id);
-
-    // Re-wake the remaining all preemption-pending tasks with lower priorities than `next`.
-    // This is necessary to handle cases where the number of IPI sends differs from the number of executions of this function.
-    while let Some(p) = moved_preemption_pending.pop() {
-        p.scheduler.wake_task(p);
-    }
-
-    // If there is a task to be invoked next, execute the task.
-    let current_task = {
-        let mut node = MCSNode::new();
-        let tasks = super::TASKS.lock(&mut node);
-        let current_task = tasks.id_to_task.get(&current_task_id).unwrap();
-        current_task.clone()
+    // `next` is marked as running, its time quantum is started, and it is
+    // stored as the running task of this CPU before the mutex of the
+    // schedulers is released, as `Scheduler::get_next()` does. `next`
+    // resumes either on its own thread or on a new thread via `NEXT_TASK`.
+    let Some(next) = get_next_task_if(|head| {
+        head > current_priority || (quantum_expired && head == current_priority)
+    }) else {
+        return;
     };
 
     #[cfg(feature = "dvfs")]
@@ -269,6 +220,9 @@ unsafe fn do_preemption() {
             // `next` does not run. `current_task` keeps running on this CPU,
             // so revert the state of `next` and the running task ID.
             // `next` had no preemption context, so it was `Runnable`.
+            //
+            // `next` has left the run queue, so it goes back to the tail of
+            // its priority level. This happens only on this failure.
             {
                 let mut node = MCSNode::new();
                 let mut task_info = next.info.lock(&mut node);
@@ -349,8 +303,9 @@ pub unsafe fn preemption() {
         heap_guard
     };
 
-    super::PREEMPTION_REQUEST[awkernel_lib::cpu::cpu_id()].store(false, Ordering::Release);
-
+    // `do_preemption` withdraws the preemption request with the mutex of the
+    // schedulers held, so that a request made after it has chosen the task
+    // to run is not lost.
     if let Err(e) = catch_unwind(|| do_preemption()) {
         awkernel_lib::heap::TALLOC.use_primary_then_backup();
         log::error!("caught panic!: {e:?}");

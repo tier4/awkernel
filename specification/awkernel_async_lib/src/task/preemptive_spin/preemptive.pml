@@ -9,10 +9,18 @@
 #include "future_mock.pml"
 #include "utility.pml"
 
-inline get_lowest_priority_task(task,ret_task,ret_cpu_id) {
+inline set_need_preemption(tid,task) {
+	lock(tid,lock_info[task]);
+	tasks[task].need_preemption = true;
+	unlock(tid,lock_info[task])
+}
+
+/* awkernel_async_lib::scheduler::request_preemption()*/ 
+inline request_preemption(tid,task) {
+	short lp_ref;short lp_running;short lp_cpu_id;bool already_running;
 	atomic{
-		printf("get_lowest_priority_task(): task = %d\n",task);
-		ret_task = - 1;ret_cpu_id = - 1;
+		printf("request_preemption(): task = %d\n",task);
+		lp_ref = - 1;lp_running = - 1;lp_cpu_id = - 1;already_running = false;
 	}
 	
 	short tasks_running[CPU_NUM];byte c_i;
@@ -23,78 +31,60 @@ inline get_lowest_priority_task(task,ret_task,ret_cpu_id) {
 	// If the task has already been running, preempt is not required.
 	for (c_i : 0 .. CPU_NUM - 1) {
 		if
-		:: tasks_running[c_i] == task -> goto finish_get_lowest_priority_task
+		:: tasks_running[c_i] == task -> already_running = true
 		:: else
 		fi
 	}
 	
-	short reference_task;byte highest_pending;
+	// Find the CPU whose task has the lowest priority.
+	// A CPU with a claim counts as running the task of the claimed priority.
+	short reference_task;
 	for (c_i : 0 .. CPU_NUM - 1) {
 		if
 		:: tasks_running[c_i] == - 1 -> skip
 		:: else -> 
 			if
-			:: d_step{ipi_requests[c_i]?[highest_pending] -> 
-				ipi_requests[c_i]?<highest_pending>;}
-				min(tasks_running[c_i],highest_pending,reference_task);
-			:: else -> reference_task = tasks_running[c_i];
+			:: claim[c_i] != - 1 -> min(tasks_running[c_i],claim[c_i],reference_task)
+			:: else -> reference_task = tasks_running[c_i]
 			fi
-		fi
-		
-		if
-		:: reference_task > ret_task -> 
-			ret_task = reference_task;
-			ret_cpu_id = c_i;
-		:: else
+			
+			if
+			:: reference_task > lp_ref -> 
+				lp_ref = reference_task;
+				lp_running = tasks_running[c_i];
+				lp_cpu_id = c_i;
+			:: else
+			fi
 		fi
 	}
 	
-	finish_get_lowest_priority_task:
-}
-
-inline set_need_preemption(tid,task) {
-	lock(tid,lock_info[task]);
-	tasks[task].need_preemption = true;
-	unlock(tid,lock_info[task])
-}
-
-/* awkernel_async_lib::scheduler::fifo::PrioritizedFIFOScheduler::invoke_preemption()*/ 
-inline invoke_preemption(tid,task,ret) {
-	short lp_task;short lp_cpu_id;
-	get_lowest_priority_task(task,lp_task,lp_cpu_id);
-	
 	if
-	:: task < lp_task -> // If lp_task is - 1,preemption will not occur.
-		set_need_preemption(tid,lp_task);
+	:: !already_running && task < lp_ref -> // If lp_ref is - 1,preemption will not be requested.
+		set_need_preemption(tid,lp_running);
 		d_step{
-			printf("invoke_preemption() send IPI: hp_task = %d,lp_task = %d,lp_cpu_id = %d,interrupt_enabled[lp_cpu_id] = %d\n",task,lp_task,lp_cpu_id,interrupt_enabled[lp_cpu_id]);
-			ipi_requests[lp_cpu_id]!!task
+			printf("request_preemption() send IPI: hp_task = %d,lp_running = %d,lp_cpu_id = %d,interrupt_enabled[lp_cpu_id] = %d\n",task,lp_running,lp_cpu_id,interrupt_enabled[lp_cpu_id]);
+			claim[lp_cpu_id] = task;
+			ipi_pending[lp_cpu_id] = true
 		}
-		ret = true
 	:: else -> 
-		d_step{
-			printf("invoke_preemption() no need to preempt: hp_task = %d,lp_task = %d\n",task,lp_task);
-			ret = false
-		}
+		printf("request_preemption() no need to preempt: hp_task = %d,lp_ref = %d\n",task,lp_ref);
 	fi
 }
 
 /* awkernel_async_lib::scheduler::fifo::PrioritizedFIFOScheduler::wake_task()*/ 
 inline wake_task(tid,task) {
-	bool preemption_invoked;
 	lock(tid,lock_global_wake_get_mutex);
-	invoke_preemption(tid,task,preemption_invoked);
 	
-	if
-	:: !preemption_invoked -> 
-		lock(tid,lock_queue[tasks[task].scheduler_type]);
-		d_step{
-			printf("wake_task(): push to queue: tid = %d,task = %d\n",tid,task);
-			queue[tasks[task].scheduler_type]!!task
-		}
-		unlock(tid,lock_queue[tasks[task].scheduler_type]);
-	:: else
-	fi
+	// The task always goes to the run queue.
+	lock(tid,lock_queue[tasks[task].scheduler_type]);
+	d_step{
+		printf("wake_task(): push to queue: tid = %d,task = %d\n",tid,task);
+		queue[tasks[task].scheduler_type]!!task;
+		queued[task] = true
+	}
+	unlock(tid,lock_queue[tasks[task].scheduler_type]);
+	
+	request_preemption(tid,task);
 	
 	unlock(tid,lock_global_wake_get_mutex);
 	d_step {
@@ -150,6 +140,7 @@ inline get_next_each_scheduler(tid,ret,sched_type) {
 		
 		if
 		:: tasks[head].state == Terminated -> 
+			queued[head] = false;
 			unlock(tid,lock_info[head]);
 			goto start_get_next
 		:: tasks[head].state == Preempted -> 
@@ -160,6 +151,7 @@ inline get_next_each_scheduler(tid,ret,sched_type) {
 		d_step {
 			printf("scheduler_get_next(): tid = %d,Chosen task = %d\n",tid,head);
 			tasks[head].state = Running;
+			queued[head] = false;
 			update_runnable_preempted_highest_priority();
 			update_running_lowest_priority();
 		}
@@ -177,9 +169,72 @@ inline get_next_each_scheduler(tid,ret,sched_type) {
 	unlock(tid,lock_queue[sched_type]);
 }
 
+/* awkernel_async_lib::scheduler::Scheduler::get_next_if() and take_head_if()*/ 
+inline get_next_if_each_scheduler(tid,ret,rejected,sched_type,cur) {
+	lock(tid,lock_queue[sched_type]);
+	
+	byte head_if;
+	
+	start_get_next_if:
+	
+	if
+	:: d_step { queue[sched_type]?[head_if] -> queue[sched_type]?<head_if> };// peek
+		lock(tid,lock_info[head_if]);
+		
+		if
+		:: tasks[head_if].state == Terminated -> 
+			d_step {
+				queue[sched_type]?head_if;
+				queued[head_if] = false
+			}
+			unlock(tid,lock_info[head_if]);
+			goto start_get_next_if
+		:: else
+		fi
+		
+		if
+		:: head_if < cur -> // The head preempts the running task.
+			queue[sched_type]?head_if;
+			
+			if
+			:: tasks[head_if].state == Preempted -> 
+				tasks[head_if].need_preemption = false
+			:: else
+			fi
+			
+			d_step {
+				printf("get_next_if(): tid = %d,Chosen task = %d\n",tid,head_if);
+				tasks[head_if].state = Running;
+				queued[head_if] = false;
+				update_runnable_preempted_highest_priority();
+				update_running_lowest_priority();
+			}
+			d_step {
+				printf("RUNNING[%d] = %d\n",cpu_id(tid),head_if);
+				RUNNING[cpu_id(tid)] = head_if;
+			}
+			ret = head_if
+		:: else -> // The head stays in the run queue.
+			d_step {
+				printf("get_next_if(): rejected: tid = %d,head = %d,cur = %d\n",tid,head_if,cur);
+				rejected = true
+			}
+		fi
+		
+		unlock(tid,lock_info[head_if])
+	:: else
+	fi
+	
+	unlock(tid,lock_queue[sched_type]);
+}
+
 /* awkernel_async_lib::task::scheduler::get_next_task() */
 inline scheduler_get_next(tid,ret) {
 	lock(tid,lock_global_wake_get_mutex);
+	
+	// This CPU takes the best task of the run queues now, so the preemption requested on it has nothing left to do.
+	claim[cpu_id(tid)] = - 1;
+	
 	byte sched_i;
 	for (sched_i : 0 .. SCHEDULER_TYPE_NUM - 1) {
 		get_next_each_scheduler(tid,ret,sched_i);
@@ -249,6 +304,7 @@ inline yield_preempted_and_wake_task(cur_task,cur_tid,next_tid) {
 	set_preempt_context(cur_task,cur_tid);
 	d_step {
 		tasks[cur_task].state = Preempted;
+		waking[cur_task]++;// The preempted task is re-queued by re_schedule().
 		update_runnable_preempted_highest_priority();
 		update_running_lowest_priority();
 	}
@@ -258,7 +314,6 @@ inline yield_preempted_and_wake_task(cur_task,cur_tid,next_tid) {
 	
 	d_step {
 		handling_interrupt[cur_tid] = false;
-		waking[cur_task]++;
 		context_switch(cur_tid,next_tid);
 	}
 	
@@ -300,13 +355,13 @@ inline take_preempt_context(task,ret) {
 * In this model,Worker and InterruptHandler has one-to-one relationship, so tid equals the interrupt handler's id.
 */ 
 proctype interrupt_handler(byte tid) provided (workers[tid].executing_in != - 1) {
-	byte cpu_id_;short cur_task;short hp_task;short next_thread;byte pending_lp_task;
-	chan moved_preemption_pending = [TASK_NUM] of { byte };
+	byte cpu_id_;short cur_task;short hp_task;short next_thread;bool rejected;byte sched_i_h;
 	
 	do
-	:: d_step {(interrupt_enabled[cpu_id(tid)] && ipi_requests[cpu_id(tid)]?[hp_task]) -> 
-			ipi_requests[cpu_id(tid)]?<hp_task>;
+	:: d_step {(interrupt_enabled[cpu_id(tid)] && ipi_pending[cpu_id(tid)]) -> 
 			cpu_id_ = cpu_id(tid);
+			ipi_pending[cpu_id_] = false;
+			handling_ipi[cpu_id_] = true;
 			interrupt_enabled[cpu_id_] = false;
 			workers[tid].interrupted = true;
 			handling_interrupt[tid] = true;
@@ -315,47 +370,38 @@ proctype interrupt_handler(byte tid) provided (workers[tid].executing_in != - 1)
 		
 		cur_task = RUNNING[cpu_id_];
 		
+		// The IPI is dropped if there is no running task: run_main takes the next task by itself.
 		if
 		:: d_step{cur_task == - 1 -> 
-			printf("There is no running task in cpu_id %d\n",cpu_id_);}
-			d_step {
-				remove_from_channel(ipi_requests[cpu_id_],hp_task);
-				waking[hp_task]++;
-			}
-			wake_task(tid,hp_task);
+			printf("There is no running task in cpu_id %d\n",cpu_id_);
+			handling_ipi[cpu_id_] = false;}
 			goto finish
 		:: else
 		fi
 		
+		/* awkernel_async_lib::scheduler::get_next_task_if() */
+		// The head of the run queues is dequeued only if it preempts the running task.
+		lock(tid,lock_global_wake_get_mutex);
+		d_step {
+			claim[cpu_id_] = - 1;
+			handling_ipi[cpu_id_] = false;
+			hp_task = - 1;
+			rejected = false;
+		}
+		for (sched_i_h : 0 .. SCHEDULER_TYPE_NUM - 1) {
+			get_next_if_each_scheduler(tid,hp_task,rejected,sched_i_h,cur_task);
+			if
+			:: hp_task != - 1 || rejected -> break
+			:: else
+			fi
+		}
+		unlock(tid,lock_global_wake_get_mutex);
+		
 		if
-		:: d_step{cur_task < hp_task -> 
-			printf("cur_task < hp_task: cpu_id = %d,cur_task = %d,hp_task = %d\n",cpu_id_,cur_task,hp_task);}
-			d_step {
-				remove_from_channel(ipi_requests[cpu_id_],hp_task);
-				waking[hp_task]++;
-			}
-			wake_task(tid,hp_task);
-			goto finish
+		:: hp_task == - 1 -> goto finish
 		:: else
 		fi
-
-		// If there is a task to be invoked next, execute the task.
-		move_channel(ipi_requests[cpu_id_],moved_preemption_pending);
-		moved_preemption_pending?hp_task;// hp_task may be updated, so the latest hp_task is used.
-		d_step {
-			printf("RUNNING[%d] = %d\n",cpu_id_,hp_task);
-			RUNNING[cpu_id_] = hp_task;
-		}
-
-		// Re-wake the remaining all preemption-pending tasks with lower priorities than `next`.
-		do
-		:: d_step{moved_preemption_pending?[pending_lp_task] -> 
-			moved_preemption_pending?pending_lp_task;
-			waking[pending_lp_task]++;}
-			wake_task(tid,pending_lp_task)
-		:: else -> break
-		od
-
+		
 		printf("Preemption Occurs: cpu_id = %d,cur_task = %d,hp_task = %d\n",cpu_id_,cur_task,hp_task);
 		lock(tid,lock_info[hp_task]);
 		if
@@ -415,19 +461,6 @@ proctype run_main(byte tid) provided (workers[tid].executing_in != - 1 && !worke
 	}
 	
 	if
-	:: RUNNING[cpu_id(tid)] == - 1 -> 
-		byte pending_task;
-		do
-		:: d_step{ipi_requests[cpu_id(tid)]?[pending_task] -> 
-			ipi_requests[cpu_id(tid)]?pending_task;
-			waking[pending_task]++;}
-			wake_task(tid,pending_task)
-		:: else -> break
-		od
-	:: else
-	fi
-	
-	if
 	:: num_terminated == TASK_NUM -> goto end
 	:: else
 	fi
@@ -436,7 +469,15 @@ proctype run_main(byte tid) provided (workers[tid].executing_in != - 1 && !worke
 	get_next_task(tid,task);
 	
 	if
-	:: task == - 1 -> goto start
+	:: task == - 1 -> 
+		// sleep_cpu() enables interrupts. An IPI delivered here is dropped because there is no running task.
+		d_step {
+			if
+			:: ipi_pending[cpu_id(tid)] -> ipi_pending[cpu_id(tid)] = false
+			:: else
+			fi
+		}
+		goto start
 	:: d_step{else -> consecutive_run_main_loop[tid] = 0;}
 	fi
 	
@@ -500,6 +541,14 @@ proctype run_main(byte tid) provided (workers[tid].executing_in != - 1 && !worke
 	goto start;
 	
 	end:
+	skip;
+	// The worker sleeps forever. As above, an IPI delivered here is dropped.
+	d_step {
+		if
+		:: ipi_pending[cpu_id(tid)] -> ipi_pending[cpu_id(tid)] = false
+		:: else
+		fi
+	}
 }
 
 

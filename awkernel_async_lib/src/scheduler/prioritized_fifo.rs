@@ -1,17 +1,11 @@
 //! A prioritized FIFO scheduler.
 
-use core::cmp::max;
-
 use super::{take_head_if, ConditionalNext, Scheduler, SchedulerType, Task};
-use crate::scheduler::{
-    peek_preemption_pending, push_preemption_pending, GLOBAL_WAKE_GET_MUTEX, PREEMPTION_ENABLED,
-};
-use crate::task::{
-    get_task, get_tasks_running, set_current_task, set_need_preemption, NUM_TASK_IN_QUEUE,
-};
+use crate::scheduler::{request_preemption, GLOBAL_WAKE_GET_MUTEX};
+use crate::task::{set_current_task, PriorityValue, NUM_TASK_IN_QUEUE};
 use crate::{scheduler::get_priority, task::State};
 use alloc::sync::Arc;
-use alloc::vec::Vec;
+use awkernel_lib::cpu::num_cpu;
 use awkernel_lib::priority_queue::PriorityQueue;
 use awkernel_lib::sync::mutex::{MCSNode, Mutex};
 use core::sync::atomic::Ordering;
@@ -50,8 +44,10 @@ impl Scheduler for PrioritizedFIFOScheduler {
         };
 
         let mut node = MCSNode::new();
-        let _guard = GLOBAL_WAKE_GET_MUTEX.lock(&mut node);
-        if !self.invoke_preemption(task.clone()) {
+        let mut state = GLOBAL_WAKE_GET_MUTEX.lock(&mut node);
+
+        // The task always goes to the run queue, so every CPU can take it.
+        {
             let mut node_inner = MCSNode::new();
             let mut data = self.data.lock(&mut node_inner);
             let internal_data = data.get_or_insert_with(PrioritizedFIFOData::new);
@@ -63,13 +59,20 @@ impl Scheduler for PrioritizedFIFOScheduler {
                 },
             );
             NUM_TASK_IN_QUEUE.fetch_add(1, Ordering::Relaxed);
-            drop(data);
-
-            // Every enqueue goes through this function, including the re-wakes
-            // that bypass `ArcWake::wake`, so notify the primary CPU here to
-            // wake an idle worker.
-            awkernel_lib::cpu::wake_cpu(0);
         }
+
+        // NOTE(atsushi421): Currently, preemption is requested regardless of the number of idle CPUs.
+        // While this implementation easily prevents priority inversion, it may also cause unnecessary preemption.
+        // Therefore, a more sophisticated implementation will be considered in the future.
+        request_preemption(&mut state, &task, 0..num_cpu());
+
+        // Every enqueue goes through this function, including the re-wakes
+        // that bypass `ArcWake::wake`, so notify the primary CPU here to
+        // wake an idle worker.
+        //
+        // This is done before the mutex is released: releasing it can
+        // preempt the calling task, which would delay the notification.
+        awkernel_lib::cpu::wake_cpu(0);
     }
 
     fn get_next(&self) -> Option<Arc<Task>> {
@@ -107,7 +110,7 @@ impl Scheduler for PrioritizedFIFOScheduler {
         }
     }
 
-    fn get_next_if(&self, pred: &dyn Fn(&Task) -> bool) -> ConditionalNext {
+    fn get_next_if(&self, pred: &dyn Fn(PriorityValue) -> bool) -> ConditionalNext {
         let mut node = MCSNode::new();
         let mut data = self.data.lock(&mut node);
 
@@ -123,51 +126,6 @@ impl Scheduler for PrioritizedFIFOScheduler {
 
     fn priority(&self) -> u8 {
         self.priority
-    }
-}
-
-impl PrioritizedFIFOScheduler {
-    fn invoke_preemption(&self, task: Arc<Task>) -> bool {
-        if !PREEMPTION_ENABLED {
-            return false;
-        }
-
-        let tasks_running = get_tasks_running()
-            .into_iter()
-            .filter(|rt| rt.task_id != 0) // Filter out idle CPUs
-            .collect::<Vec<_>>();
-
-        // If the task has already been running, preempt is not required.
-        if tasks_running.is_empty() || tasks_running.iter().any(|rt| rt.task_id == task.id) {
-            return false;
-        }
-
-        let preemption_target = tasks_running
-            .iter()
-            .filter_map(|rt| {
-                get_task(rt.task_id).map(|t| {
-                    let highest_pending = peek_preemption_pending(rt.cpu_id).unwrap_or(t.clone());
-                    (max(t, highest_pending), rt.cpu_id)
-                })
-            })
-            .min()
-            .unwrap();
-
-        let (target_task, target_cpu) = preemption_target;
-        if task.preempts(&target_task) {
-            push_preemption_pending(target_cpu, task);
-            let preempt_irq = awkernel_lib::interrupt::get_preempt_irq();
-            set_need_preemption(target_task.id, target_cpu);
-            awkernel_lib::interrupt::send_ipi(preempt_irq, target_cpu as u32);
-
-            // NOTE(atsushi421): Currently, preemption is requested regardless of the number of idle CPUs.
-            // While this implementation easily prevents priority inversion, it may also cause unnecessary preemption.
-            // Therefore, a more sophisticated implementation will be considered in the future.
-
-            return true;
-        }
-
-        false
     }
 }
 

@@ -7,13 +7,9 @@
 use super::{ConditionalNext, Scheduler, SchedulerType, Task};
 use crate::{
     scheduler::{
-        get_priority, peek_preemption_pending, push_preemption_pending, ClusteredTask,
-        GLOBAL_WAKE_GET_MUTEX, PREEMPTION_ENABLED,
+        get_priority, request_preemption, start_running, ClusteredTask, GLOBAL_WAKE_GET_MUTEX,
     },
-    task::{
-        get_task, get_task_running, set_current_task, set_need_preemption, State, TaskInfo,
-        MAX_TASK_PRIORITY,
-    },
+    task::{set_current_task, PriorityInfo, PriorityValue, State, TaskInfo, MAX_TASK_PRIORITY},
 };
 use core::marker::PhantomData;
 
@@ -70,21 +66,34 @@ impl<O: ClusteredOrdering> Scheduler for ClusteredScheduler<O> {
         }
 
         let mut node = MCSNode::new();
-        let _guard = GLOBAL_WAKE_GET_MUTEX.lock(&mut node);
-        if !self.invoke_preemption(task.clone()) {
+        let mut state = GLOBAL_WAKE_GET_MUTEX.lock(&mut node);
+
+        // The task always goes to the run queue, so every CPU of its set can
+        // take it, and the clustered task counter and `queued_cpu_mask` see
+        // it.
+        {
             let mut node_inner = MCSNode::new();
             let mut data = self.data.lock(&mut node_inner);
             let queue = data.get_or_insert_with(|| ReadyQueue::new(num_cpu()));
             queue
-                .push(key, cpu_set, ClusteredTask::new(task))
+                .push(key, cpu_set, ClusteredTask::new(task.clone()))
                 .expect("clustered scheduler: failed to push a task");
-            drop(data);
-
-            // Every enqueue goes through this function, including the re-wakes
-            // that bypass `ArcWake::wake`, so notify the primary CPU here to
-            // wake an idle worker in the set.
-            awkernel_lib::cpu::wake_cpu(0);
         }
+
+        // The victim is the busy CPU of the set whose task has the lowest
+        // priority. An idle CPU in the set does not stop the request: a
+        // sleeping CPU runs a queued task only after the primary CPU wakes
+        // it. The cost is that the preemption can be unneeded when the idle
+        // CPU would have taken the task soon.
+        request_preemption(&mut state, &task, cpu_set.iter());
+
+        // Every enqueue goes through this function, including the re-wakes
+        // that bypass `ArcWake::wake`, so notify the primary CPU here to
+        // wake an idle worker in the set.
+        //
+        // This is done before the mutex is released: releasing it can
+        // preempt the calling task, which would delay the notification.
+        awkernel_lib::cpu::wake_cpu(0);
     }
 
     fn get_next(&self) -> Option<Arc<Task>> {
@@ -124,10 +133,57 @@ impl<O: ClusteredOrdering> Scheduler for ClusteredScheduler<O> {
         }
     }
 
-    fn get_next_if(&self, _pred: &dyn Fn(&Task) -> bool) -> ConditionalNext {
-        // `get_next_if` runs on the primary CPU. Spawn removes CPU 0 from
-        // every set, so no queued task is runnable there (see `get_next`).
-        ConditionalNext::Empty
+    fn get_next_if(&self, pred: &dyn Fn(PriorityValue) -> bool) -> ConditionalNext {
+        let cpu_id = awkernel_lib::cpu::cpu_id();
+
+        let mut node = MCSNode::new();
+        let mut data = self.data.lock(&mut node);
+        let Some(queue) = (*data).as_mut() else {
+            return ConditionalNext::Empty;
+        };
+
+        // Note: as in `get_next`, the primary CPU finds no task here.
+        loop {
+            let Some(key) = queue.peek_key_for_cpu(cpu_id) else {
+                return ConditionalNext::Empty;
+            };
+
+            // The queue does not expose the task of a key. `wake_task`
+            // derives both the key and `Task::priority` from the same
+            // ordering time, and a queued task is not woken again, so the
+            // priority of the task is recomputed from the key.
+            let priority =
+                PriorityInfo::combine_priority(self.priority, MAX_TASK_PRIORITY - key.priority.0);
+
+            // The head can be a finished task. `pred` is monotonic, so a
+            // rejection of it rejects the tasks behind it too.
+            if !pred(priority) {
+                return ConditionalNext::Rejected;
+            }
+
+            let Some((_, _, mut entry)) = queue.pop_for_cpu(cpu_id) else {
+                return ConditionalNext::Empty;
+            };
+
+            // take() decrements the counters; entry then drops with inner == None.
+            let Some(task) = entry.take() else {
+                continue;
+            };
+
+            {
+                let mut node = MCSNode::new();
+                let mut task_info = task.info.lock(&mut node);
+
+                if matches!(task_info.state, State::Terminated | State::Panicked) {
+                    continue;
+                }
+
+                debug_assert_eq!(task.priority.value(), priority);
+                start_running(&task, &mut task_info);
+            }
+
+            return ConditionalNext::Taken(task);
+        }
     }
 
     fn scheduler_name(&self) -> SchedulerType {
@@ -158,86 +214,5 @@ impl<O: ClusteredOrdering> ClusteredScheduler<O> {
             priority: get_priority(&O::KIND),
             ordering: PhantomData,
         }
-    }
-
-    fn invoke_preemption(&self, task: Arc<Task>) -> bool {
-        if !PREEMPTION_ENABLED {
-            return false;
-        }
-
-        let cpu_set = task.cpu_set.expect("Task has no CPU set");
-
-        // Find the CPU whose target (running or pending-preemption) task has
-        // the lowest priority among the busy CPUs of the set.
-        let mut victim: Option<(usize, Arc<Task>)> = None;
-
-        for cpu_id in cpu_set.iter() {
-            let task_running = get_task_running(cpu_id);
-
-            // If the task has already been running, preempt is not required.
-            if task_running.task_id == task.id {
-                return false;
-            }
-
-            // An idle CPU does not stop the preemption. A task queued before
-            // or after this one can take the idle CPU first, and a sleeping
-            // CPU runs a queued task only after the primary CPU wakes it. So
-            // this task can preempt the lowest-priority busy CPU even if the
-            // set has an idle CPU. The cost is that the preemption can be
-            // unneeded, and the victim waits for the primary CPU to wake a
-            // sleeping CPU. If the set of the victim holds no idle CPU, the
-            // victim waits for its own CPU while the idle CPU stays idle.
-            if task_running.task_id == 0 {
-                continue;
-            }
-
-            // A running task that is missing from the task table finished
-            // after the read above, so this CPU counts as idle too.
-            let Some(task_running) = get_task(task_running.task_id) else {
-                continue;
-            };
-
-            let target_task = match peek_preemption_pending(cpu_id) {
-                Some(pending) => task_running.max(pending),
-                None => task_running,
-            };
-
-            match victim {
-                Some((_, ref lowest)) if target_task >= *lowest => (),
-                _ => victim = Some((cpu_id, target_task)),
-            }
-        }
-
-        let Some((victim_cpu, target_task)) = victim else {
-            return false;
-        };
-
-        if task.preempts(&target_task) {
-            push_preemption_pending(victim_cpu, task);
-            let preempt_irq = awkernel_lib::interrupt::get_preempt_irq();
-            set_need_preemption(target_task.id, victim_cpu);
-            awkernel_lib::interrupt::send_ipi(preempt_irq, victim_cpu as u32);
-
-            // NOTE: The task is now pinned to `victim_cpu`'s preemption-pending
-            // heap and is not in the affinity queue, so it is invisible to the
-            // other CPUs in its `cpu_set` (neither `pop_for_cpu`, the clustered
-            // task counter, nor `queued_cpu_mask` sees it). If another CPU in
-            // the set is or becomes idle while the IPI is in flight, it cannot pick
-            // the task up and may go to sleep — a latency window bounded by the
-            // IPI delivery plus the victim's interrupt-disabled sections. This
-            // is not a lost wakeup: the task is eventually run either by the
-            // victim's preemption handler (`do_preemption`), or re-woken by the
-            // victim's `run_main` if its running task finishes first, in which
-            // case this function decides again. `run_main` checks the pending
-            // heap again before the victim sleeps. Future work:
-            // an enqueue-instead-of-pin strategy (push to the affinity queue
-            // and treat the IPI as a hint) would close this window, but it
-            // requires redesigning the duplicate-IPI suppression that the
-            // pending heap currently provides via `peek_preemption_pending`.
-
-            return true;
-        }
-
-        false
     }
 }
