@@ -81,11 +81,12 @@ impl<O: ClusteredOrdering> Scheduler for ClusteredScheduler<O> {
                 .expect("clustered scheduler: failed to push a task")
         };
 
-        // The victim is the busy CPU of the set whose task has the lowest
-        // priority. An idle CPU in the set does not stop the request: a
-        // sleeping CPU runs a queued task only after the primary CPU wakes
-        // it. The cost is that the preemption can be unneeded when the idle
-        // CPU would have taken the task soon.
+        // The victim is the CPU of the set whose task has the lowest
+        // priority, among the busy CPUs and the CPUs that hold a claim (see
+        // `request_preemption`). An idle CPU in the set does not stop the
+        // request: a sleeping CPU runs a queued task only after the primary
+        // CPU wakes it. The cost is that the preemption can be unneeded when
+        // the idle CPU would have taken the task soon.
         //
         // The key is recorded with the request, so that the victim takes
         // this task and not another task that claimed another CPU.

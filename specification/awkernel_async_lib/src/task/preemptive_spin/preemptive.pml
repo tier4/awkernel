@@ -47,13 +47,20 @@ inline request_preemption(tid,task) {
 	
 	// Find the CPU whose task has the lowest priority.
 	// A CPU with a claim counts as running the task of the claimed priority.
+	// This holds even if the CPU runs no task, as in claim_victim of clustered.pml.
+	// An idle CPU without a claim is skipped.
 	short reference_task;
 	for (c_i : 0 .. CPU_NUM - 1) {
 		if
+#ifdef MUTANT_IDLE_CLAIM_IGNORED
 		:: tasks_running[c_i] == - 1 -> skip
-		:: else -> 
+#else
+		:: tasks_running[c_i] == - 1 && claim[c_i] == - 1 -> skip
+#endif
+		:: else ->
 			if
-			:: claim[c_i] != - 1 -> min(tasks_running[c_i],claim[c_i],reference_task)
+			:: tasks_running[c_i] == - 1 -> reference_task = claim[c_i]
+			:: tasks_running[c_i] != - 1 && claim[c_i] != - 1 -> min(tasks_running[c_i],claim[c_i],reference_task)
 			:: else -> reference_task = tasks_running[c_i]
 			fi
 			
@@ -69,7 +76,11 @@ inline request_preemption(tid,task) {
 	
 	if
 	:: !already_running && task < lp_ref -> // If lp_ref is - 1,preemption will not be requested.
-		set_need_preemption(tid,lp_running);
+		// The victim can run no task if it holds a claim.
+		if
+		:: lp_running != - 1 -> set_need_preemption(tid,lp_running)
+		:: else
+		fi
 		d_step{
 			printf("request_preemption() send IPI: hp_task = %d,lp_running = %d,lp_cpu_id = %d,interrupt_enabled[lp_cpu_id] = %d\n",task,lp_running,lp_cpu_id,interrupt_enabled[lp_cpu_id]);
 			claim[lp_cpu_id] = task;

@@ -166,8 +166,12 @@ pub(crate) struct SchedState {
     /// taken the task that made it. The CPU then examines the whole run
     /// queues, so no task is missed.
     ///
-    /// A claim remains while the CPU runs no task. Nothing reads it then,
-    /// and `get_next_task()` handles it before the CPU runs a task again.
+    /// A claim remains while the CPU runs no task, until `get_next_task()`
+    /// handles it before the CPU runs a task again. The CPU still counts as
+    /// running a task of the claimed priority then, because it takes the
+    /// claimant first. A task of a higher priority woken in the meantime
+    /// therefore replaces the claim, and does not wait for the claimant.
+    /// No claim is made on an idle CPU that holds none.
     claim: [Option<Claim>; NUM_MAX_CPU],
 }
 
@@ -228,11 +232,12 @@ static GLOBAL_WAKE_GET_MUTEX: Mutex<SchedState> = Mutex::new(SchedState {
 ///
 /// The victim is the CPU among `cpus` whose task has the lowest priority,
 /// where a CPU with a pending request counts as running a task of the
-/// claimed priority (see [`SchedState`]). Idle CPUs are skipped: an idle
-/// CPU takes the task from the run queue by itself, and the request is sent
-/// anyway because a sleeping CPU is woken only through the primary CPU.
-/// Whichever CPU is first takes the task, and the other one finds nothing
-/// to do.
+/// claimed priority (see [`SchedState`]). This holds even if the CPU runs no
+/// task, because it takes the claimant first when it chooses its next task.
+/// Idle CPUs without a request are skipped: an idle CPU takes the task from
+/// the run queue by itself, and the request is sent anyway because a
+/// sleeping CPU is woken only through the primary CPU. Whichever CPU is
+/// first takes the task, and the other one finds nothing to do.
 ///
 /// `task` stays in the run queue. The victim dequeues it, or the head of the
 /// run queues, in `get_next_task_if()` if that task preempts its running
@@ -295,20 +300,31 @@ fn claim_victim(
             return None;
         }
 
-        if running_id == 0 {
-            continue;
-        }
-
         // A running task that is missing from the task table finished after
         // the read above, so this CPU counts as idle too.
-        let Some(running) = get_task(running_id) else {
-            continue;
+        let running = if running_id == 0 {
+            None
+        } else {
+            get_task(running_id)
         };
 
-        let mut effective = running.priority.value();
-        if let Some(claim) = &state.claim[cpu_id] {
-            effective = effective.max(claim.priority);
-        }
+        let effective = match (running, &state.claim[cpu_id]) {
+            (Some(running), Some(claim)) => running.priority.value().max(claim.priority),
+            (Some(running), None) => running.priority.value(),
+
+            // The CPU has finished its task and has not chosen the next one
+            // yet. It counts as running a task of the claimed priority,
+            // because `get_next_task()` takes a clustered claimant first,
+            // and otherwise the head of the run queues, which is not lower
+            // than a claimant still in the queue. If this CPU were skipped,
+            // a task woken now would not claim it, and could wait for the
+            // claimant of a lower priority.
+            (None, Some(claim)) => claim.priority,
+
+            // An idle CPU without a claim takes the task from the run queue
+            // by itself.
+            (None, None) => continue,
+        };
 
         match victim {
             Some((_, lowest)) if effective >= lowest => (),

@@ -87,7 +87,7 @@ ltl claim_implies_ipi {
 #define stranded(t,c,o) (ready(t) && CAN(t,c) && RUNNING[c] != - 1 && RUNNING[c] < t && \
 	running_can_move(c,o) && RUNNING[o] > t)
 
-// Tasks 0 and 1 are the tasks that are woken in a row and request preemption.
+// Tasks 0 and 1 are the tasks that are woken in a row and request preemption in WORKLOAD=0.
 #define P_NO_STRANDED_TASK \
 	implies(stable && both_running, \
 	!stranded(0,0,1) && !stranded(0,1,0) && !stranded(1,0,1) && !stranded(1,1,0))
@@ -112,7 +112,9 @@ always(runnable_is_queued,P_RUNNABLE_IS_QUEUED)
 always(claim_implies_ipi,P_CLAIM_IMPLIES_IPI)
 
 // no_stranded_task holds only if the affinity fixes the CPU of every task that is preempted (see README).
-#if AFFINITY_PATTERN >= 2 && SCHED_TYPE_PATTERN == 0
+// It is defined only for WORKLOAD=0: in WORKLOAD=1, task 0 may run on both CPUs for AFFINITY_PATTERN=2,
+// and it can run on CPU 1, the only CPU of tasks 1 and 2, while CPU 0 runs task 3.
+#if WORKLOAD == 0 && AFFINITY_PATTERN >= 2 && SCHED_TYPE_PATTERN == 0
 always(no_stranded_task,P_NO_STRANDED_TASK)
 
 // All the safety properties. They are verified in one run.

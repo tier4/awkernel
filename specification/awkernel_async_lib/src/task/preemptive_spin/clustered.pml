@@ -87,13 +87,20 @@ inline claim_victim(tid,task,task_queued,displaced,displaced_queued) {
 	
 	// Find the CPU whose task has the lowest priority among the CPUs the task may run on.
 	// A CPU with a claim counts as running the task of the claimed priority.
+	// This holds even if the CPU runs no task, because it takes the claimant first when it chooses its next task.
+	// An idle CPU without a claim is skipped.
 	short reference_task;
 	for (c_i : 0 .. CPU_NUM - 1) {
 		if
+#ifdef MUTANT_IDLE_CLAIM_IGNORED
 		:: tasks_running[c_i] == - 1 || !can_run(task,c_i) -> skip
-		:: else -> 
+#else
+		:: (tasks_running[c_i] == - 1 && claim[c_i] == - 1) || !can_run(task,c_i) -> skip
+#endif
+		:: else ->
 			if
-			:: claim[c_i] != - 1 -> min(tasks_running[c_i],claim[c_i],reference_task)
+			:: tasks_running[c_i] == - 1 -> reference_task = claim[c_i]
+			:: tasks_running[c_i] != - 1 && claim[c_i] != - 1 -> min(tasks_running[c_i],claim[c_i],reference_task)
 			:: else -> reference_task = tasks_running[c_i]
 			fi
 			
@@ -290,7 +297,36 @@ inline get_next_if_each_scheduler(tid,ret,rejected,sched_type,cur) {
 	unlock(tid,lock_queue[sched_type]);
 }
 
-/* awkernel_async_lib::scheduler::clustered::ClusteredScheduler::get_claimed_if()*/ 
+// For verification. The CPU of tid has just taken `taken`, the claimant of its claim, before the head of the run queues.
+// This must not bypass a task of a higher priority that may run on the CPU and holds no claim on another CPU:
+// no CPU is going to take that task for it, so it would wait for `taken`, although it could run on this CPU.
+// A task of a higher priority that holds a claim on another CPU is taken by that CPU, as in the example of Claimant in Awkernel.
+inline assert_no_bypassed_task(tid,taken) {
+	d_step {
+		byte nb_t;byte nb_c;bool nb_claimed;
+		for (nb_t : 0 .. TASK_NUM - 1) {
+			nb_claimed = false;
+			for (nb_c : 0 .. CPU_NUM - 1) {
+				if
+				:: nb_c != cpu_id(tid) && claim[nb_c] == nb_t && claim_queued[nb_c] -> nb_claimed = true
+				:: else
+				fi
+			}
+
+			if
+			:: nb_t < taken && queued[nb_t] && can_run(nb_t,cpu_id(tid)) && !nb_claimed ->
+				printf("assert_no_bypassed_task(): cpu = %d,taken = %d,bypassed = %d\n",cpu_id(tid),taken,nb_t);
+				assert(false)
+			:: else
+			fi
+		}
+		
+		// Reset the variables, so that they do not distinguish the states.
+		nb_t = 0;nb_c = 0;nb_claimed = false
+	}
+}
+
+/* awkernel_async_lib::scheduler::clustered::ClusteredScheduler::get_claimed_if()*/
 // Dequeue the claimant, whose entry is in its run queue. The predicate has already accepted it.
 inline get_claimed(tid,ret,claimant) {
 	lock(tid,lock_queue[tasks[claimant].scheduler_type]);
@@ -307,11 +343,12 @@ inline get_claimed(tid,ret,claimant) {
 	if
 	:: tasks[claimant].state == Terminated -> 
 		queued[claimant] = false
-	:: else -> 
+	:: else ->
 		start_running(tid,claimant);
-		ret = claimant
+		ret = claimant;
+		assert_no_bypassed_task(tid,claimant)
 	fi
-	
+
 	unlock(tid,lock_info[claimant]);
 	unlock(tid,lock_queue[tasks[claimant].scheduler_type]);
 }
