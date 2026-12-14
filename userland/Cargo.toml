@@ -86,6 +86,14 @@ optional = true
 path = "../applications/tests/test_voluntary_preemption"
 optional = true
 
+[dependencies.test_wake_irq_disabled]
+path = "../applications/tests/test_wake_irq_disabled"
+optional = true
+
+[dependencies.test_clustered_claim]
+path = "../applications/tests/test_clustered_claim"
+optional = true
+
 [dependencies.test_edf]
 path = "../applications/tests/test_edf"
 optional = true
@@ -137,6 +145,8 @@ test_dag = ["dep:test_dag"]
 test_dvfs = ["dep:test_dvfs", "dvfs"]
 test_raspi_dvfs = ["dep:test_raspi_dvfs"]
 test_voluntary_preemption = ["dep:test_voluntary_preemption"]
+test_wake_irq_disabled = ["dep:test_wake_irq_disabled"]
+test_clustered_claim = ["dep:test_clustered_claim"]
 test_edf = ["dep:test_edf"]
 test_llft = ["dep:test_llft"]
 test_dvfs_task = ["dep:test_dvfs_task", "dvfs"]

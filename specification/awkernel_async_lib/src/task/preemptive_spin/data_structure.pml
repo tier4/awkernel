@@ -7,7 +7,8 @@ typedef Worker {
 
 Worker workers[WORKER_NUM]
 
-mtype = { Initialized,Runnable,Running,Waiting,Terminated,Pending,Preempted }// Panic is not considered.
+mtype = { Initialized,Runnable,Running,Waiting,Terminated,Preempted }// Task states. Panic is not considered.
+mtype = { Pending,Ready }// Results of polling a future.
 
 /* awkernel_async_lib::task::TaskInfo */
 typedef TaskInfo {
@@ -23,7 +24,8 @@ TaskInfo tasks[TASK_NUM]
 
 short RUNNING[CPU_NUM] = - 1// task_id when this CPU is executing a task, -1 otherwise.
 bool interrupt_enabled[CPU_NUM] = false// Whether the interrupt handler is enabled in each CPU.
-chan ipi_requests[CPU_NUM] = [TASK_NUM] of { byte }// task_id that requested preemption.
+short claim[CPU_NUM] = - 1// SchedState::claim. The task_id (= priority) for which preemption was requested on this CPU and is not handled yet, -1 otherwise.
+bool ipi_pending[CPU_NUM] = false// Whether the preemption IPI is sent to this CPU and is not delivered yet.
 short NEXT_TASK[CPU_NUM] = - 1// Although this is a vector in Awkernel, this model addresses these like atomic variables.
 chan PREEMPTED_TASK[CPU_NUM] = [TASK_NUM] of { byte }// Preempted task_id.
 

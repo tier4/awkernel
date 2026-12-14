@@ -9,7 +9,7 @@
 #[cfg(not(feature = "no_preempt"))]
 mod preempt;
 
-use crate::scheduler::{self, get_scheduler, pop_preemption_pending, Scheduler, SchedulerType};
+use crate::scheduler::{self, get_scheduler, Scheduler, SchedulerType};
 use alloc::{
     borrow::Cow,
     collections::{btree_map, BTreeMap},
@@ -86,31 +86,6 @@ impl Task {
     pub fn scheduler_name(&self) -> SchedulerType {
         self.scheduler.scheduler_name()
     }
-
-    /// True if `self` must preempt `other`, i.e. `self` has a strictly higher
-    /// priority (scheduler priority, then task priority; see `PriorityInfo`).
-    ///
-    /// Equal priorities never preempt. Within a priority level the schedulers
-    /// are FIFO (PrioritizedFIFO, EDF on equal deadlines) or
-    /// rotate by their own time quantum (PrioritizedRR), so a task woken while
-    /// an equal-priority task is running waits in the run queue instead of
-    /// displacing it.
-    ///
-    /// The one exception is the PrioritizedRR time quantum:
-    /// `PrioritizedRRScheduler::invoke_preemption_tick` pushes the next
-    /// runnable task to the preemption-pending heap if its priority is at
-    /// least that of the running task, and `preempt::do_preemption` lets such
-    /// an equal-priority pending task preempt a running PrioritizedRR task so
-    /// that the quantum rotates tasks of the same priority.
-    ///
-    /// This is deliberately not `self > other`: [`Ord`] for `Task` breaks
-    /// priority ties by task ID to give the preemption-pending heaps a total
-    /// order, and that tie-break must not decide whether a running task is
-    /// preempted.
-    #[inline(always)]
-    pub(crate) fn preempts(&self, other: &Self) -> bool {
-        self.priority > other.priority
-    }
 }
 
 impl PartialEq for Task {
@@ -120,22 +95,6 @@ impl PartialEq for Task {
 }
 
 impl Eq for Task {}
-
-impl PartialOrd for Task {
-    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Task {
-    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
-        // Higher (larger) priority is greater.
-        match self.priority.cmp(&other.priority) {
-            core::cmp::Ordering::Equal => self.id.cmp(&other.id),
-            ord => ord,
-        }
-    }
-}
 
 unsafe impl Sync for Task {}
 unsafe impl Send for Task {}
@@ -187,7 +146,6 @@ pub struct TaskInfo {
     last_executed_time: awkernel_lib::time::Instant,
     absolute_deadline: Option<u64>,
     need_sched: bool,
-    pub(crate) need_preemption: bool,
     panicked: bool,
     pub(crate) dag_info: Option<DagInfo>,
 
@@ -355,7 +313,6 @@ impl Tasks {
                     last_executed_time: awkernel_lib::time::Instant::now(),
                     absolute_deadline: None,
                     need_sched: false,
-                    need_preemption: false,
                     panicked: false,
                     dag_info,
 
@@ -1324,17 +1281,14 @@ pub fn run_main() {
         #[cfg(feature = "perf")]
         perf::start_kernel();
 
+        #[cfg(feature = "dvfs")]
         let cpu_id = awkernel_lib::cpu::cpu_id();
-        if scheduler::PREEMPTION_ENABLED && RUNNING[cpu_id].load(Ordering::Relaxed) == 0 {
-            // Re-wake all preemption-pending tasks, because the preemption is no longer required.
-            while let Some(p) = pop_preemption_pending(cpu_id) {
-                p.scheduler.wake_task(p);
-            }
-        }
 
+        // A preemption requested for the previous task of this CPU needs no
+        // handling here: the task that requested it is in the run queue, and
+        // `scheduler::get_next_task()` withdraws the request when it
+        // dequeues the best task for this CPU.
         if let Some(task) = get_next_task() {
-            PREEMPTION_REQUEST[cpu_id].store(false, Ordering::Relaxed);
-
             #[cfg(not(feature = "no_preempt"))]
             {
                 // If the next task is a preempted task, then the current task will yield to the thread holding the next task.
@@ -1505,16 +1459,10 @@ pub fn run_main() {
                 }
             }
         } else {
-            // A waker that read this CPU as busy can pin a task here after the
-            // re-wake at the top of the loop. While this CPU runs no task, the
-            // preemption IPI can leave that task pinned, so re-wake it instead
-            // of sleeping. `get_next_task` took `GLOBAL_WAKE_GET_MUTEX`, so this
-            // check sees the pin of every such waker.
-            if scheduler::PREEMPTION_ENABLED && scheduler::peek_preemption_pending(cpu_id).is_some()
-            {
-                continue;
-            }
-
+            // A woken task is always in a run queue, and every enqueue
+            // notifies the primary CPU, which wakes this CPU. So nothing has
+            // to be checked before sleeping, even if a waker read this CPU
+            // as busy and requested a preemption on it.
             #[cfg(feature = "perf")]
             perf::start_idle();
 
@@ -1633,45 +1581,61 @@ pub fn get_scheduler_type_by_task_id(task_id: u32) -> Option<SchedulerType> {
     })
 }
 
+/// Request a preemption on `cpu_id`.
+///
+/// This must be called with `GLOBAL_WAKE_GET_MUTEX` held, as
+/// `clear_preemption_request()` is, so that a request made after `cpu_id`
+/// chose its task is not lost.
 #[inline(always)]
-pub fn set_need_preemption(task_id: u32, cpu_id: usize) {
+pub(crate) fn set_need_preemption(cpu_id: usize) {
+    PREEMPTION_REQUEST[cpu_id].store(true, Ordering::Release);
+}
+
+/// Withdraw the preemption request on `cpu_id`.
+///
+/// This must be called with `GLOBAL_WAKE_GET_MUTEX` held, as the wake paths
+/// call `set_need_preemption()` with it held, so that a request made after
+/// the calling CPU chose its task is not lost.
+#[inline(always)]
+pub(crate) fn clear_preemption_request(cpu_id: usize) {
+    PREEMPTION_REQUEST[cpu_id].store(false, Ordering::Release);
+}
+
+/// Mark the task running on the calling CPU as panicked. This is called by
+/// the panic handler before the stack is unwound.
+///
+/// No preemption is performed here. The panic can have happened with the
+/// mutex of the schedulers held, and the preemption locks that mutex, so it
+/// would deadlock on the calling CPU. The mutex is released when the stack
+/// is unwound, and the panicked task is preempted like other tasks after
+/// that.
+pub fn panicking() {
+    let Some(task_id) = get_current_task(awkernel_lib::cpu::cpu_id()) else {
+        return;
+    };
+
     let mut node = MCSNode::new();
     let tasks = TASKS.lock(&mut node);
 
     if let Some(task) = tasks.id_to_task.get(&task_id) {
         let mut node = MCSNode::new();
         let mut info = task.info.lock(&mut node);
-        info.need_preemption = true;
-    }
-
-    PREEMPTION_REQUEST[cpu_id].store(true, Ordering::Release);
-}
-
-pub fn panicking() {
-    let Some(task_id) = get_current_task(awkernel_lib::cpu::cpu_id()) else {
-        return;
-    };
-
-    {
-        let mut node = MCSNode::new();
-        let tasks = TASKS.lock(&mut node);
-
-        if let Some(task) = tasks.id_to_task.get(&task_id) {
-            let mut node = MCSNode::new();
-            let mut info = task.info.lock(&mut node);
-            info.scheduler_type = SchedulerType::Panicked;
-            info.panicked = true;
-        } else {
-            #[allow(clippy::needless_return)]
-            return;
-        }
-    }
-
-    #[cfg(not(feature = "no_preempt"))]
-    unsafe {
-        preempt::preemption();
+        info.scheduler_type = SchedulerType::Panicked;
+        info.panicked = true;
     }
 }
+
+/// A snapshot of [`PriorityInfo`]: the scheduler priority in the upper bits
+/// and the task priority in the lower bits. A larger value is a higher
+/// priority.
+#[cfg(target_pointer_width = "64")]
+pub(crate) type PriorityValue = u64;
+
+/// A snapshot of [`PriorityInfo`]: the scheduler priority in the upper bits
+/// and the task priority in the lower bits. A larger value is a higher
+/// priority.
+#[cfg(target_pointer_width = "32")]
+pub(crate) type PriorityValue = u32;
 
 pub struct PriorityInfo {
     #[cfg(target_pointer_width = "64")]
@@ -1692,6 +1656,12 @@ impl PriorityInfo {
         }
     }
 
+    /// Return the current priority as a plain value.
+    #[inline(always)]
+    pub(crate) fn value(&self) -> PriorityValue {
+        self.priority.load(Ordering::Relaxed)
+    }
+
     #[cfg(target_pointer_width = "64")]
     pub fn update_priority_info(&self, scheduler_priority: u8, task_priority: u64) {
         self.priority.store(
@@ -1709,13 +1679,13 @@ impl PriorityInfo {
     }
 
     #[cfg(target_pointer_width = "64")]
-    fn combine_priority(scheduler_priority: u8, task_priority: u64) -> u64 {
+    pub(crate) fn combine_priority(scheduler_priority: u8, task_priority: u64) -> u64 {
         assert!(task_priority < (1 << 56), "Task priority exceeds 56 bits");
         ((scheduler_priority as u64) << 56) | (task_priority & ((1 << 56) - 1))
     }
 
     #[cfg(target_pointer_width = "32")]
-    fn combine_priority(scheduler_priority: u8, task_priority: u64) -> u32 {
+    pub(crate) fn combine_priority(scheduler_priority: u8, task_priority: u64) -> u32 {
         let task_priority_32 = task_priority as u32;
         assert!(
             task_priority_32 < (1 << 24),

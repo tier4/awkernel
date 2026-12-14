@@ -4,7 +4,7 @@
 use super::{ConditionalNext, Scheduler, SchedulerType, Task};
 use crate::{
     scheduler::get_priority,
-    task::{set_current_task, State, NUM_TASK_IN_QUEUE},
+    task::{set_current_task, PriorityValue, State, NUM_TASK_IN_QUEUE},
 };
 use alloc::{collections::VecDeque, sync::Arc};
 use awkernel_lib::sync::mutex::{MCSNode, Mutex};
@@ -69,9 +69,6 @@ impl Scheduler for PanickedScheduler {
                     continue;
                 }
 
-                if task_info.state == State::Preempted {
-                    task_info.need_preemption = false;
-                }
                 task_info.state = State::Running;
                 set_current_task(awkernel_lib::cpu::cpu_id(), task.id);
             }
@@ -80,7 +77,7 @@ impl Scheduler for PanickedScheduler {
         }
     }
 
-    fn get_next_if(&self, _pred: &dyn Fn(&Task) -> bool) -> ConditionalNext {
+    fn get_next_if(&self, _pred: &dyn Fn(PriorityValue) -> bool) -> ConditionalNext {
         // Panicked tasks have the lowest priority, but `Task::priority` still
         // holds the priority a task had before it panicked, so `pred` cannot
         // judge them. They are never taken ahead of a running task.
