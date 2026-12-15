@@ -327,7 +327,7 @@ impl GICv3 {
 }
 
 impl InterruptController for GICv3 {
-    fn enable_irq(&mut self, irq: u16) {
+    fn enable_irq(&mut self, irq: u16) -> Result<(), &'static str> {
         if irq < 1020 {
             let idx = irq >> 5;
             let mask = 1 << (irq & (NUM_INTS_PER_REG - 1)) as u32;
@@ -345,14 +345,13 @@ impl InterruptController for GICv3 {
                 wait_gicd_rwp(self.gicd_base);
             }
 
-            let cpu_id = awkernel_lib::cpu::cpu_id();
-            log::info!("GICv3: IRQ #{irq} has been enabled on CPU#{cpu_id}.");
+            Ok(())
         } else {
-            log::warn!("GICv3: IRQ #{irq} is not supported.");
+            Err("GICv3: the IRQ is not supported.")
         }
     }
 
-    fn disable_irq(&mut self, irq: u16) {
+    fn disable_irq(&mut self, irq: u16) -> Result<(), &'static str> {
         if irq < 1020 {
             let idx = irq >> 5;
             let mask = 1 << (irq & (NUM_INTS_PER_REG - 1)) as u32;
@@ -370,10 +369,9 @@ impl InterruptController for GICv3 {
                 wait_gicd_rwp(self.gicd_base);
             }
 
-            let cpu_id = awkernel_lib::cpu::cpu_id();
-            log::info!("GICv3: IRQ #{irq} has been disabled on CPU#{cpu_id}.");
+            Ok(())
         } else {
-            log::warn!("GICv3: IRQ #{irq} is not supported.");
+            Err("GICv3: the IRQ is not supported.")
         }
     }
 

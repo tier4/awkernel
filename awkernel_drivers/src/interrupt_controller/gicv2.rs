@@ -197,13 +197,9 @@ impl GICv2 {
 pub type IRQNumber = u16;
 
 impl InterruptController for GICv2 {
-    fn enable_irq(&mut self, irq: u16) {
+    fn enable_irq(&mut self, irq: u16) -> Result<(), &'static str> {
         if irq > self.max_it {
-            log::warn!(
-                "GICv2: Failed to enable IRQ #{irq}, because it is greater than {}.",
-                self.max_it
-            );
-            return;
+            return Err("GICv2: the IRQ is greater than the maximum.");
         }
 
         let idx = irq >> 5;
@@ -212,18 +208,12 @@ impl InterruptController for GICv2 {
 
         registers::GICD_ISENABLER.write(mask, base);
 
-        let cpu_id = awkernel_lib::cpu::cpu_id();
-
-        log::info!("GICv2: IRQ #{irq} has been enabled on CPU#{cpu_id}.");
+        Ok(())
     }
 
-    fn disable_irq(&mut self, irq: u16) {
+    fn disable_irq(&mut self, irq: u16) -> Result<(), &'static str> {
         if irq > self.max_it {
-            log::warn!(
-                "GICv2: Failed to disable IRQ #{irq}, because it is greater than {}.",
-                self.max_it
-            );
-            return;
+            return Err("GICv2: the IRQ is greater than the maximum.");
         }
 
         let idx = irq >> 5;
@@ -232,7 +222,7 @@ impl InterruptController for GICv2 {
 
         registers::GICD_ICENABLER.write(mask, base);
 
-        log::info!("GICv2: IRQ #{irq} has been disabled.");
+        Ok(())
     }
 
     fn pending_irqs(&self) -> Box<dyn Iterator<Item = u16>> {

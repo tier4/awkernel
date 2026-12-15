@@ -312,26 +312,24 @@ impl Apic for X2Apic {
 }
 
 impl InterruptController for Xapic {
-    fn enable_irq(&mut self, irq: u16) {
+    fn enable_irq(&mut self, _irq: u16) -> Result<(), &'static str> {
         // Set 8th bit of SVR to 1.
         let svr = registers::XAPIC_SPURIOUS_INTERRUPT_VECTOR;
         let mut svr_bits = svr.read(self.apic_base);
         svr_bits |= 1 << 8;
         svr.write(svr_bits, self.apic_base);
 
-        let cpu_id = awkernel_lib::cpu::cpu_id();
-        log::info!("XAPIC: IRQ #{irq} has been enabled on CPU#{cpu_id}.");
+        Ok(())
     }
 
-    fn disable_irq(&mut self, irq: u16) {
+    fn disable_irq(&mut self, _irq: u16) -> Result<(), &'static str> {
         // Set 8th bit of SVR to 0.
         let svr = registers::XAPIC_SPURIOUS_INTERRUPT_VECTOR;
         let mut svr_bits = svr.read(self.apic_base);
         svr_bits &= !(1 << 8);
         svr.write(svr_bits, self.apic_base);
 
-        let cpu_id = awkernel_lib::cpu::cpu_id();
-        log::info!("XAPIC: IRQ #{irq} has been disabled on CPU#{cpu_id}.");
+        Ok(())
     }
 
     fn pending_irqs(&self) -> Box<dyn Iterator<Item = u16>> {
@@ -432,7 +430,7 @@ impl InterruptController for Xapic {
 }
 
 impl InterruptController for X2Apic {
-    fn enable_irq(&mut self, irq: u16) {
+    fn enable_irq(&mut self, _irq: u16) -> Result<(), &'static str> {
         // Enable x2APIC
         let mut msr = Msr::new(registers::IA32_APIC_BASE_MSR);
         unsafe {
@@ -447,18 +445,16 @@ impl InterruptController for X2Apic {
             registers::X2APIC_SPURIOUS_INTERRUPT_VECTOR.write(svr_bits);
         }
 
-        let cpu_id = awkernel_lib::cpu::cpu_id();
-        log::info!("x2APIC: IRQ #{irq} has been enabled on CPU#{cpu_id}.");
+        Ok(())
     }
 
-    fn disable_irq(&mut self, irq: u16) {
+    fn disable_irq(&mut self, _irq: u16) -> Result<(), &'static str> {
         // Set 8th bit of SVR to 0.
         let mut svr_bits = unsafe { registers::X2APIC_SPURIOUS_INTERRUPT_VECTOR.read() };
         svr_bits &= !(1 << 8);
         unsafe { registers::X2APIC_SPURIOUS_INTERRUPT_VECTOR.write(svr_bits) };
 
-        let cpu_id = awkernel_lib::cpu::cpu_id();
-        log::info!("x2APIC: IRQ #{irq} has been disabled on CPU#{cpu_id}.");
+        Ok(())
     }
 
     fn pending_irqs(&self) -> Box<dyn Iterator<Item = u16>> {

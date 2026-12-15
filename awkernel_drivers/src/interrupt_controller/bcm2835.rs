@@ -81,7 +81,7 @@ impl BCM2835IntCtrl {
 }
 
 impl InterruptController for BCM2835IntCtrl {
-    fn enable_irq(&mut self, irq: u16) {
+    fn enable_irq(&mut self, irq: u16) -> Result<(), &'static str> {
         let bit = (irq & (32 - 1)) as u32;
         let cpu_id = awkernel_lib::cpu::cpu_id();
 
@@ -93,15 +93,13 @@ impl InterruptController for BCM2835IntCtrl {
             irq if irq < 64 => registers::IRQ_ENABLE_BASIC.write(1 << bit, self.base),
             irq if irq < 96 => registers::IRQ_ENABLE1.write(1 << bit, self.base),
             irq if irq < 128 => registers::IRQ_ENABLE2.write(1 << bit, self.base),
-            _ => log::warn!(
-                "BCM2835 IRQ: Failed to enable IRQ #{irq} because it is greater than 127."
-            ),
+            _ => return Err("BCM2835 IRQ: the IRQ is greater than 127."),
         }
 
-        log::info!("BCM2835 IRQ: IRQ #{irq} has been enabled.");
+        Ok(())
     }
 
-    fn disable_irq(&mut self, irq: u16) {
+    fn disable_irq(&mut self, irq: u16) -> Result<(), &'static str> {
         let bit = (irq & (32 - 1)) as u32;
         let cpu_id = awkernel_lib::cpu::cpu_id();
 
@@ -113,12 +111,10 @@ impl InterruptController for BCM2835IntCtrl {
             irq if irq < 64 => registers::IRQ_DISABLE_BASIC.write(1 << bit, self.base),
             irq if irq < 96 => registers::IRQ_DISABLE1.write(1 << bit, self.base),
             irq if irq < 128 => registers::IRQ_DISABLE2.write(1 << bit, self.base),
-            _ => log::warn!(
-                "BCM2835 IRQ: Failed to disable IRQ #{irq} because it is greater than 127."
-            ),
+            _ => return Err("BCM2835 IRQ: the IRQ is greater than 127."),
         }
 
-        log::info!("BCM2835 IRQ: IRQ #{irq} has been disabled.");
+        Ok(())
     }
 
     fn pending_irqs(&self) -> Box<dyn Iterator<Item = u16>> {

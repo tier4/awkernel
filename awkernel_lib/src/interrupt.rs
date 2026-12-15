@@ -22,8 +22,18 @@ pub trait Interrupt {
 }
 
 pub trait InterruptController: Sync + Send {
-    fn enable_irq(&mut self, irq: u16);
-    fn disable_irq(&mut self, irq: u16);
+    /// Enable the interrupt.
+    ///
+    /// This is called with the lock of `INTERRUPT_CONTROLLER` held, so this
+    /// must not use `log` (see the comment at `INTERRUPT_CONTROLLER`). Return
+    /// an error instead, and the caller logs it.
+    fn enable_irq(&mut self, irq: u16) -> Result<(), &'static str>;
+
+    /// Disable the interrupt.
+    ///
+    /// As `enable_irq()`, this must not use `log`.
+    fn disable_irq(&mut self, irq: u16) -> Result<(), &'static str>;
+
     fn pending_irqs(&self) -> Box<dyn Iterator<Item = u16>>;
 
     /// Send an inter-process interrupt to `target` CPU.
@@ -82,6 +92,10 @@ type NameAndCallback = (Cow<'static, str>, Box<dyn Fn(u16) + Send + Sync>);
 // pending `IRQ_HANDLERS` writer then blocks every CPU that takes an IRQ in
 // `IRQ_HANDLERS.read()` with interrupts disabled, so no CPU is left to resume
 // the task. `handle_irqs` therefore drops its guard before `preemption()`.
+//
+// Do not use `log` while holding `INTERRUPT_CONTROLLER`. The buffered logger
+// wakes its task, and waking a task can call `send_ipi`, which locks
+// `INTERRUPT_CONTROLLER` again on the same CPU and deadlocks.
 static INTERRUPT_CONTROLLER: RwLock<Option<Box<dyn InterruptController>>> = RwLock::new(None);
 static IRQ_HANDLERS: RwLock<BTreeMap<u16, NameAndCallback>> = RwLock::new(BTreeMap::new());
 
@@ -221,21 +235,37 @@ where
 
 /// Enable the interrupt.
 pub fn enable_irq(irq: u16) {
-    let mut controller = INTERRUPT_CONTROLLER.write();
-    if let Some(ctrl) = controller.as_mut() {
-        ctrl.enable_irq(irq);
-    } else {
-        log::warn!("Interrupt controller is not yet enabled.");
+    let (cpu_id, result) = {
+        let mut controller = INTERRUPT_CONTROLLER.write();
+        let result = match controller.as_mut() {
+            Some(ctrl) => ctrl.enable_irq(irq),
+            None => Err("Interrupt controller is not yet enabled."),
+        };
+        (crate::cpu::cpu_id(), result)
+        // The controller lock is released here, before logging; see above.
+    };
+
+    match result {
+        Ok(()) => log::info!("IRQ #{irq} has been enabled on CPU#{cpu_id}."),
+        Err(e) => log::warn!("Failed to enable IRQ #{irq}: {e}"),
     }
 }
 
 /// Disable the interrupt.
 pub fn disable_irq(irq: u16) {
-    let mut controller = INTERRUPT_CONTROLLER.write();
-    if let Some(ctrl) = controller.as_mut() {
-        ctrl.disable_irq(irq);
-    } else {
-        log::warn!("Interrupt controller is not yet enabled.");
+    let (cpu_id, result) = {
+        let mut controller = INTERRUPT_CONTROLLER.write();
+        let result = match controller.as_mut() {
+            Some(ctrl) => ctrl.disable_irq(irq),
+            None => Err("Interrupt controller is not yet enabled."),
+        };
+        (crate::cpu::cpu_id(), result)
+        // The controller lock is released here, before logging; see above.
+    };
+
+    match result {
+        Ok(()) => log::info!("IRQ #{irq} has been disabled on CPU#{cpu_id}."),
+        Err(e) => log::warn!("Failed to disable IRQ #{irq}: {e}"),
     }
 }
 

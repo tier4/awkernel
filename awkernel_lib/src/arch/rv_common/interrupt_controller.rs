@@ -28,7 +28,7 @@ pub(super) const fn clint() -> &'static Clint {
 
 impl interrupt::InterruptController for InterruptController {
     #[inline]
-    fn enable_irq(&mut self, irq: u16) {
+    fn enable_irq(&mut self, irq: u16) -> Result<(), &'static str> {
         match irq {
             0 => self.clint.enable_soft_interrupt(),
             _ => {
@@ -36,10 +36,12 @@ impl interrupt::InterruptController for InterruptController {
                 let _ = self.plic.enable_interrupt(context, irq);
             }
         }
+
+        Ok(())
     }
 
     #[inline]
-    fn disable_irq(&mut self, irq: u16) {
+    fn disable_irq(&mut self, irq: u16) -> Result<(), &'static str> {
         match irq {
             0 => self.clint.disable_soft_interrupt(),
             _ => {
@@ -47,6 +49,8 @@ impl interrupt::InterruptController for InterruptController {
                 let _ = self.plic.disable_interrupt(context, irq);
             }
         }
+
+        Ok(())
     }
 
     #[inline]
