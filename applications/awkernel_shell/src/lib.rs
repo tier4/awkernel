@@ -15,11 +15,23 @@ use awkernel_async_lib::{
 };
 use awkernel_lib::{console, sync::mutex::MCSNode, IS_STD};
 use blisp::{embedded, runtime::FFI};
-use core::time::Duration;
+use core::{
+    future::{poll_fn, Future},
+    pin::pin,
+    sync::atomic::{AtomicBool, Ordering},
+    task::Poll,
+    time::Duration,
+};
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 
 const SERVICE_NAME: &str = "[Awkernel] shell";
+
+/// Interval at which the shell polls the UART if no interrupt arrives.
+const POLLING_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Set by the UART's interrupt handler when the UART receives data.
+static RECEIVED: AtomicBool = AtomicBool::new(false);
 
 pub fn init() {
     let task_id = task::spawn(
@@ -28,34 +40,61 @@ pub fn init() {
         SchedulerType::PrioritizedFIFO(0),
     );
 
-    if let Some(irq) = awkernel_lib::console::irq_id() {
-        if awkernel_lib::interrupt::register_handler(
-            irq,
-            "serial port (awkernel_shell)".into(),
-            Box::new(move |_irq| task::wake(task_id)),
-        )
-        .is_err()
-        {
-            log::warn!("Failed to initialize UART's interrupt handler.");
-        }
-    }
+    enable_recv_interrupt(task_id);
 }
 
 #[cfg(feature = "dvfs")]
 pub fn init_with_freq(freq: u64) {
     let scheduler = SchedulerType::PrioritizedFIFO(0);
     let task_id = task::spawn_with_freq(SERVICE_NAME.into(), console_handler(), scheduler, freq);
-    if let Some(irq) = awkernel_lib::console::irq_id() {
-        if awkernel_lib::interrupt::register_handler(
-            irq,
-            "serial port (awkernel_shell)".into(),
-            Box::new(move |_irq| task::wake(task_id)),
-        )
-        .is_err()
-        {
-            log::warn!("Failed to initialize UART's interrupt handler.");
-        }
+    enable_recv_interrupt(task_id);
+}
+
+/// Wake the shell, whose task ID is `task_id`, when the UART receives data.
+///
+/// The shell also polls the UART (see `wait_input`), so it works without the
+/// interrupt on the platforms where the interrupt is not available.
+fn enable_recv_interrupt(task_id: u32) {
+    let Some(irq) = console::irq_id() else {
+        return;
+    };
+
+    if awkernel_lib::interrupt::register_handler(
+        irq,
+        "serial port (awkernel_shell)".into(),
+        Box::new(move |_irq| {
+            console::acknowledge_recv_interrupt();
+
+            // Set the flag before waking the shell, so that the shell does
+            // not miss it.
+            RECEIVED.store(true, Ordering::Release);
+            task::wake(task_id);
+        }),
+    )
+    .is_err()
+    {
+        log::warn!("Failed to initialize UART's interrupt handler.");
+        return;
     }
+
+    console::enable_recv_interrupt();
+    awkernel_lib::interrupt::enable_irq(irq);
+}
+
+/// Wait until the UART receives data or `POLLING_INTERVAL` elapses.
+async fn wait_input() {
+    let mut timeout = pin!(sleep(POLLING_INTERVAL));
+
+    // `sleep` stays pending when the task is woken before the time elapses, so
+    // the flag tells whether the interrupt handler woke the task.
+    poll_fn(|cx| {
+        if RECEIVED.swap(false, Ordering::Acquire) {
+            Poll::Ready(())
+        } else {
+            timeout.as_mut().poll(cx).map(|_| ())
+        }
+    })
+    .await
 }
 
 async fn console_handler() -> TaskResult {
@@ -141,9 +180,9 @@ async fn console_handler() -> TaskResult {
 
                 line.push(c);
             }
+        } else {
+            wait_input().await;
         }
-
-        sleep(Duration::from_millis(20)).await;
     }
 }
 

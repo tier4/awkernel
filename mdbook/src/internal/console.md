@@ -135,15 +135,16 @@ impl Console for PL011 {
     }
 
     fn enable_recv_interrupt(&mut self) {
-        registers::UART0_IMSC.setbits(IMSC_RXIM, self.base_addr);
+        registers::UART0_IMSC.setbits(IMSC_RXIM | IMSC_RTIM, self.base_addr);
     }
 
     fn disable_recv_interrupt(&mut self) {
-        registers::UART0_IMSC.clrbits(IMSC_RXIM, self.base_addr);
+        registers::UART0_IMSC.clrbits(IMSC_RXIM | IMSC_RTIM, self.base_addr);
     }
 
     fn acknowledge_recv_interrupt(&mut self) {
-        registers::UART0_ICR.write(registers::ICR::RXIC, self.base_addr);
+        use registers::ICR;
+        registers::UART0_ICR.write(ICR::RXIC | ICR::RTIC, self.base_addr);
     }
 
     fn irq_id(&self) -> u16 {

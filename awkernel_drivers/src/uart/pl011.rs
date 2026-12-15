@@ -115,6 +115,14 @@ mod registers {
 /// Interrupt Mask Set/Clear register mask for receive interrupt
 const IMSC_RXIM: u32 = 1 << 4;
 
+/// Interrupt Mask Set/Clear register mask for receive timeout interrupt.
+///
+/// The receive interrupt is asserted only when the receive FIFO reaches the
+/// level of `UART0_IFLS`, which is more than 1 byte. This one is asserted when
+/// fewer bytes stay in the FIFO, so it is needed to be notified of a single
+/// key input.
+const IMSC_RTIM: u32 = 1 << 6;
+
 impl PL011 {
     /// Constructor for PL011 struct.
     pub fn new(base_addr: usize, irq: u16) -> Self {
@@ -169,15 +177,16 @@ impl Console for PL011 {
     }
 
     fn enable_recv_interrupt(&mut self) {
-        registers::UART0_IMSC.setbits(IMSC_RXIM, self.base_addr);
+        registers::UART0_IMSC.setbits(IMSC_RXIM | IMSC_RTIM, self.base_addr);
     }
 
     fn disable_recv_interrupt(&mut self) {
-        registers::UART0_IMSC.clrbits(IMSC_RXIM, self.base_addr);
+        registers::UART0_IMSC.clrbits(IMSC_RXIM | IMSC_RTIM, self.base_addr);
     }
 
     fn acknowledge_recv_interrupt(&mut self) {
-        registers::UART0_ICR.write(registers::ICR::RXIC, self.base_addr);
+        use registers::ICR;
+        registers::UART0_ICR.write(ICR::RXIC | ICR::RTIC, self.base_addr);
     }
 
     fn irq_id(&self) -> u16 {
