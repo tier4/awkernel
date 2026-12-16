@@ -69,8 +69,8 @@ impl awkernel_lib::console::Console for Console {
         // TODO
     }
 
-    fn acknowledge_recv_interrupt(&mut self) {
-        // TODO
+    fn recv_interrupt_acknowledger(&self) -> Box<dyn Fn() + Send + Sync> {
+        Box::new(|| ()) // TODO
     }
 
     fn get(&mut self) -> Option<u8> {

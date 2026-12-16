@@ -9,19 +9,14 @@ use alloc::{
     vec::Vec,
 };
 use awkernel_async_lib::{
+    r#yield,
     scheduler::SchedulerType,
-    sleep,
     task::{self, TaskResult},
+    timeout,
 };
 use awkernel_lib::{console, sync::mutex::MCSNode, IS_STD};
 use blisp::{embedded, runtime::FFI};
-use core::{
-    future::{poll_fn, Future},
-    pin::pin,
-    sync::atomic::{AtomicBool, Ordering},
-    task::Poll,
-    time::Duration,
-};
+use core::{future::poll_fn, task::Poll, time::Duration};
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 
@@ -29,9 +24,6 @@ const SERVICE_NAME: &str = "[Awkernel] shell";
 
 /// Interval at which the shell polls the UART if no interrupt arrives.
 const POLLING_INTERVAL: Duration = Duration::from_millis(20);
-
-/// Set by the UART's interrupt handler when the UART receives data.
-static RECEIVED: AtomicBool = AtomicBool::new(false);
 
 pub fn init() {
     let task_id = task::spawn(
@@ -52,10 +44,12 @@ pub fn init_with_freq(freq: u64) {
 
 /// Wake the shell, whose task ID is `task_id`, when the UART receives data.
 ///
-/// The shell also polls the UART (see `wait_input`), so it works without the
+/// The shell also polls the UART (see `read_byte`), so it works without the
 /// interrupt on the platforms where the interrupt is not available.
 fn enable_recv_interrupt(task_id: u32) {
-    let Some(irq) = console::irq_id() else {
+    let (Some(irq), Some(acknowledge)) =
+        (console::irq_id(), console::recv_interrupt_acknowledger())
+    else {
         return;
     };
 
@@ -63,11 +57,7 @@ fn enable_recv_interrupt(task_id: u32) {
         irq,
         "serial port (awkernel_shell)".into(),
         Box::new(move |_irq| {
-            console::acknowledge_recv_interrupt();
-
-            // Set the flag before waking the shell, so that the shell does
-            // not miss it.
-            RECEIVED.store(true, Ordering::Release);
+            acknowledge();
             task::wake(task_id);
         }),
     )
@@ -81,20 +71,13 @@ fn enable_recv_interrupt(task_id: u32) {
     awkernel_lib::interrupt::enable_irq(irq);
 }
 
-/// Wait until the UART receives data or `POLLING_INTERVAL` elapses.
-async fn wait_input() {
-    let mut timeout = pin!(sleep(POLLING_INTERVAL));
-
-    // `sleep` stays pending when the task is woken before the time elapses, so
-    // the flag tells whether the interrupt handler woke the task.
-    poll_fn(|cx| {
-        if RECEIVED.swap(false, Ordering::Acquire) {
-            Poll::Ready(())
-        } else {
-            timeout.as_mut().poll(cx).map(|_| ())
-        }
-    })
-    .await
+/// Read a byte from the UART, or return `None` if `POLLING_INTERVAL` elapses.
+///
+/// This does not register a waker, because the interrupt handler wakes the
+/// shell by its task ID.
+async fn read_byte() -> Option<u8> {
+    let read = poll_fn(|_| console::get().map_or(Poll::Pending, Poll::Ready));
+    timeout(POLLING_INTERVAL, read).await
 }
 
 async fn console_handler() -> TaskResult {
@@ -136,8 +119,16 @@ async fn console_handler() -> TaskResult {
     console::print("\r\nEnjoy!\r\n\r\n");
 
     console::print("> ");
+    let mut n: u8 = 0;
     loop {
-        if let Some(c) = console::get() {
+        if let Some(c) = read_byte().await {
+            // `read_byte()` does not wait while the UART has data, so yield
+            // periodically not to occupy the CPU during a long input.
+            n = n.wrapping_add(1);
+            if n & 0x0f == 0 {
+                r#yield().await;
+            }
+
             if c == 0x08 || c == 0x7F || c == 0x15 {
                 // backspace, delete
                 if !line.is_empty() {
@@ -180,8 +171,6 @@ async fn console_handler() -> TaskResult {
 
                 line.push(c);
             }
-        } else {
-            wait_input().await;
         }
     }
 }

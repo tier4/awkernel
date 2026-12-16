@@ -46,6 +46,7 @@
 //! with a specific base address and IRQ number, then call `init_device` to initialize the device.
 //! Writing to the UART can be achieved using the `write_str` method from the `Write` trait.
 
+use alloc::boxed::Box;
 use awkernel_lib::console::Console;
 use core::{arch::asm, fmt::Write};
 
@@ -141,6 +142,9 @@ impl PL011 {
         let ibrd: u32 = bauddiv / 1000;
         let fbrd: u32 = ((bauddiv - ibrd * 1000) * 64 + 500) / 1000;
 
+        // Mask all interrupts, because an earlier boot stage may have left some
+        // of them enabled, and nobody would clear them.
+        registers::UART0_IMSC.write(0, self.base_addr);
         registers::UART0_ICR.write(registers::ICR::all(), self.base_addr); // clear interrupts
         registers::UART0_IBRD.write(ibrd, self.base_addr);
         registers::UART0_FBRD.write(fbrd, self.base_addr);
@@ -184,9 +188,12 @@ impl Console for PL011 {
         registers::UART0_IMSC.clrbits(IMSC_RXIM | IMSC_RTIM, self.base_addr);
     }
 
-    fn acknowledge_recv_interrupt(&mut self) {
+    fn recv_interrupt_acknowledger(&self) -> Box<dyn Fn() + Send + Sync> {
         use registers::ICR;
-        registers::UART0_ICR.write(ICR::RXIC | ICR::RTIC, self.base_addr);
+        let base_addr = self.base_addr;
+
+        // `UART0_ICR` is write-1-to-clear, so no lock is needed.
+        Box::new(move || registers::UART0_ICR.write(ICR::RXIC | ICR::RTIC, base_addr))
     }
 
     fn irq_id(&self) -> u16 {

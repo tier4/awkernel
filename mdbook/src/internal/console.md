@@ -16,8 +16,11 @@ pub trait Console: Write + Send {
     /// Disable the reception interrupt.
     fn disable_recv_interrupt(&mut self);
 
-    /// Acknowledge to the reception interrupt.
-    fn acknowledge_recv_interrupt(&mut self);
+    /// Return a function that acknowledges the reception interrupt.
+    ///
+    /// The function is called by the interrupt handler without the lock of the
+    /// console, so it must be safe to call while another CPU uses the console.
+    fn recv_interrupt_acknowledger(&self) -> Box<dyn Fn() + Send + Sync>;
 
     /// Get IRQ#.
     fn irq_id(&self) -> u16;
@@ -46,7 +49,7 @@ There are several functions regarding the `Console` trait in [awkernel_lib/src/c
 | `fn disable()` | Disable the console. |
 | `fn enable_recv_interrupt()` | Enable the reception interrupt. |
 | `fn disable_recv_interrupt()` | Disable the reception interrupt. |
-| `fn acknowledge_recv_interrupt()` | Acknowledge to the reception interrupt. |
+| `fn recv_interrupt_acknowledger() -> Option<Box<dyn Fn() + Send + Sync>>` | Return a function that acknowledges the reception interrupt without locking the console. |
 | `fn irq_id()` | Get IRQ#. |
 | `fn get()` | Read a byte. |
 | `fn put(data: u8)` | Write a byte. |
@@ -93,8 +96,8 @@ impl Console for Uart {
         self.port.disable_interrupt();
     }
 
-    fn acknowledge_recv_interrupt(&mut self) {
-        // nothing to do
+    fn recv_interrupt_acknowledger(&self) -> Box<dyn Fn() + Send + Sync> {
+        Box::new(|| ()) // nothing to do
     }
 
     fn irq_id(&self) -> u16 {
@@ -142,9 +145,12 @@ impl Console for PL011 {
         registers::UART0_IMSC.clrbits(IMSC_RXIM | IMSC_RTIM, self.base_addr);
     }
 
-    fn acknowledge_recv_interrupt(&mut self) {
+    fn recv_interrupt_acknowledger(&self) -> Box<dyn Fn() + Send + Sync> {
         use registers::ICR;
-        registers::UART0_ICR.write(ICR::RXIC | ICR::RTIC, self.base_addr);
+        let base_addr = self.base_addr;
+
+        // `UART0_ICR` is write-1-to-clear, so no lock is needed.
+        Box::new(move || registers::UART0_ICR.write(ICR::RXIC | ICR::RTIC, base_addr))
     }
 
     fn irq_id(&self) -> u16 {
