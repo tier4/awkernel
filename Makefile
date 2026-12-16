@@ -68,8 +68,16 @@ FORCE:
 # AArch64
 aarch64: kernel8.img
 
+# The kernel does not compile without a board, so check every board if BSP is
+# unset. raspi3 is not listed, because it has the same features as raspi4.
 check_aarch64: FORCE
+ifeq ($(BSP),)
+	$(MAKE) check_aarch64 BSP=aarch64_virt
+	$(MAKE) check_aarch64 BSP=raspi4
+	$(MAKE) check_aarch64 BSP=raspi5
+else
 	cargo +$(RUSTV) check_aarch64 $(AARCH64_OPT) $(SCHED_OPT)
+endif
 
 target/aarch64-kernel/$(BUILD)/awkernel: FORCE
 	RUSTFLAGS="$(RUSTC_MISC_ARGS)" cargo +$(RUSTV) aarch64 $(AARCH64_OPT) $(SCHED_OPT)
