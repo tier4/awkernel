@@ -11,7 +11,7 @@ test_awkernel_lib = "test --package awkernel_lib --no-default-features --feature
 test_awkernel_async_lib = "test --package awkernel_async_lib --features std"
 test_awkernel_drivers = "test --package awkernel_drivers --no-default-features --features std"
 test_smoltcp = "test --package smoltcp --no-default-features --features std --features awkernel"
-test_rd_gen_to_dags = "test --package rd_gen_to_dags --no-default-features --features std --features milliseconds"
+test_rd_gen_to_dags = "test --package rd_gen_to_dags --no-default-features --features std --features milliseconds --features awkernel_async_lib/sched_prioritized_fifo"
 
 clippy_x86 = "clippy --package awkernel_userland --features x86 --target targets/x86_64-kernel.json -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec"
 clippy_raspi = "clippy --package awkernel_userland --features raspi --target targets/aarch64-kernel.json -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec"
@@ -20,7 +20,7 @@ clippy_aarch64_virt = "clippy --package awkernel_userland --features aarch64_vir
 clippy_std = "clippy --package awkernel_userland --features std"
 clippy_rv32 = "clippy --package awkernel_userland --features rv32 --target riscv32imac-unknown-none-elf -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec"
 clippy_rv64 = "clippy --package awkernel_userland --features rv64 --target riscv64gc-unknown-none-elf -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec"
-clippy_rd_gen_to_dags = "clippy --package rd_gen_to_dags --no-default-features  --features std --features milliseconds"
+clippy_rd_gen_to_dags = "clippy --package rd_gen_to_dags --no-default-features  --features std --features milliseconds --features awkernel_async_lib/sched_prioritized_fifo"
 
 check_aarch64 = "check --package awkernel_userland --features aarch64 --target targets/aarch64-kernel.json -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec"
 check_x86 = "check --package awkernel_userland --features x86 --target targets/x86_64-kernel.json -Zbuild-std=core,alloc,compiler_builtins -Zbuild-std-features=compiler-builtins-mem -Zjson-target-spec"

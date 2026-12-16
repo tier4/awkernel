@@ -13,7 +13,6 @@ embedded-hal-nb = "1.0"
 [dependencies.awkernel_async_lib]
 path = "../../../awkernel_async_lib"
 default-features = false
-features = ["sched_prioritized_fifo"]
 
 [dependencies.awkernel_drivers]
 path = "../../../awkernel_drivers"
