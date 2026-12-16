@@ -901,11 +901,17 @@ mod tests {
     #[test]
     fn stale_imu_times_out_and_clears_queues() {
         let mut core = arrived_core(T0);
-        // An IMU message stamped 250 ms before `now`, with a fresh vehicle twist.
-        let now = T0 + 300 * MS;
-        assert!(core
-            .on_vehicle_twist(vehicle_twist_at(now, 1.0, 0.0), now)
-            .is_err());
+        // 100 ms later both inputs are still fresh: a second vehicle twist is queued and the
+        // core waits for an IMU message.
+        let now = T0 + 100 * MS;
+        assert_eq!(
+            core.on_vehicle_twist(vehicle_twist_at(now, 1.0, 0.0), now)
+                .unwrap_err(),
+            NoOutput::ImuQueueEmpty
+        );
+        assert_eq!(core.queue_sizes(), (2, 0));
+
+        // An IMU message stamped 250 ms before `now` is stale and clears the queued twists.
         let err = core
             .on_imu(base_link_imu(now - 250 * MS, [0.0; 3]), now)
             .unwrap_err();
@@ -926,12 +932,25 @@ mod tests {
         assert!(matches!(err, NoOutput::ImuTimeout { .. }));
     }
 
+    // The check is `dt > message_timeout_sec` (strict), as in the reference. 200 ms converts to
+    // exactly the f64 0.2, so the boundary is stable for the default timeout.
     #[test]
     fn input_exactly_at_the_timeout_is_still_fresh() {
         let mut core = arrived_core(T0);
         assert!(core
             .on_imu(base_link_imu(T0, [0.0; 3]), T0 + 200 * MS)
             .is_ok());
+    }
+
+    #[test]
+    fn input_one_nanosecond_past_the_timeout_is_stale() {
+        let mut core = arrived_core(T0);
+        // Both latest stamps are T0; the vehicle twist is checked first.
+        let err = core
+            .on_imu(base_link_imu(T0, [0.0; 3]), T0 + 200 * MS + 1)
+            .unwrap_err();
+        assert!(matches!(err, NoOutput::VehicleTwistTimeout { .. }));
+        assert_eq!(core.queue_sizes(), (0, 0));
     }
 
     // --- out-of-order input ---------------------------------------------------------------
