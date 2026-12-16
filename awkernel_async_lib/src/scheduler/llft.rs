@@ -21,7 +21,7 @@ impl ClusteredOrdering for LeastLatestFinish {
         match &info.dag_info {
             Some(dag_info) => calculate_dag_latest_finish_priority(dag_info, wake_time, info.state),
             None => {
-                let deadline = wake_time + relative_deadline;
+                let deadline = wake_time.saturating_add(relative_deadline);
                 (deadline, deadline)
             }
         }

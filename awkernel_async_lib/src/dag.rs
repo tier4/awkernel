@@ -674,10 +674,9 @@ impl Dag {
                 "The DAG source released a job before its next release time was set"
             );
             if let Some(relative_deadline) = sink_relative_deadline {
-                let relative_deadline_us = relative_deadline.as_micros() as u64;
                 let job_info = JobInfo {
                     release_time,
-                    absolute_deadline: release_time + relative_deadline_us,
+                    absolute_deadline: saturating_add_us(release_time, relative_deadline),
                 };
                 jobs.insert(job, job_info);
                 return JobTimingSnapshot {
@@ -817,17 +816,22 @@ struct JobTimingSnapshot {
     sink_relative_deadline: Option<Duration>,
 }
 
+/// Add `duration` to `time` in microseconds, the unit of
+/// `awkernel_lib::delay::uptime()`. The result saturates at `u64::MAX`.
+fn saturating_add_us(time: u64, duration: Duration) -> u64 {
+    let duration_us = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
+    time.saturating_add(duration_us)
+}
+
 impl JobTimingSnapshot {
     fn deadline(&self, dag_id: u32, wake_time: u64) -> u64 {
         match self.job {
             Some(job) => job.absolute_deadline,
             None => {
-                // Microseconds, the unit of `awkernel_lib::delay::uptime()`.
-                let relative_deadline_us = self
+                let relative_deadline = self
                     .sink_relative_deadline
-                    .map(|deadline| deadline.as_micros() as u64)
                     .unwrap_or_else(|| panic!("DAG {dag_id} has no sink relative deadline set"));
-                wake_time + relative_deadline_us
+                saturating_add_us(wake_time, relative_deadline)
             }
         }
     }
@@ -836,8 +840,7 @@ impl JobTimingSnapshot {
         let deadline = self.deadline(dag_id, wake_time);
         let ordering_time = match (self.job, self.timing) {
             (Some(job), Some(timing)) => {
-                let offset = timing.latest_finish().as_micros() as u64;
-                job.release_time + offset
+                saturating_add_us(job.release_time, timing.latest_finish())
             }
             _ => deadline,
         };
@@ -1650,6 +1653,35 @@ mod tests {
         assert_eq!(dag.get_or_release_job(sink, true).job, Some(job_1));
         assert!(!dag.has_stale_deadline(sink));
         assert!(!dag.jobs.lock(&mut MCSNode::new()).contains_key(&0));
+    }
+
+    #[test]
+    fn huge_relative_deadline_saturates() {
+        assert_eq!(saturating_add_us(10, Duration::from_micros(50)), 60);
+        assert_eq!(saturating_add_us(10, Duration::MAX), u64::MAX);
+
+        // 2^64 + 5 us, whose lower 64 bits are 5.
+        let duration = Duration::from_micros(u64::MAX) + Duration::from_micros(6);
+        assert_eq!(saturating_add_us(10, duration), u64::MAX);
+
+        let dag = create_dag();
+        let source = dag.add_node_with_topic_edges(&[], &["saturation_test".into()], None);
+        let sink = dag.add_node_with_topic_edges(&["saturation_test".into()], &[], None);
+        dag.set_relative_deadline(sink, Duration::MAX).unwrap();
+        let info = DagInfo {
+            dag_id: dag.id,
+            node_id: source.index() as u32,
+        };
+
+        // Before the release of a job, and after it.
+        for state in [State::Preempted, State::Runnable] {
+            dag.set_next_release_time(Instant::zero() + Duration::from_micros(10));
+            assert_eq!(
+                calculate_and_update_dag_deadline(&info, 20, state),
+                u64::MAX
+            );
+        }
+        remove_dag(dag.id);
     }
 
     #[test]
