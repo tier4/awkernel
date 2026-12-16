@@ -354,13 +354,6 @@ impl Tasks {
     }
 
     #[inline(always)]
-    fn wake(&self, id: u32) {
-        if let Some(task) = self.id_to_task.get(&id) {
-            task.clone().wake();
-        }
-    }
-
-    #[inline(always)]
     fn remove(&mut self, id: u32) {
         self.id_to_task.remove(&id);
     }
@@ -1498,9 +1491,11 @@ pub unsafe fn run() {
 /// Wake `task_id` up.
 #[inline(always)]
 pub fn wake(task_id: u32) {
-    let mut node = MCSNode::new();
-    let gurad = TASKS.lock(&mut node);
-    gurad.wake(task_id);
+    // The lock of `TASKS` must be released before the task is woken, because
+    // the schedulers lock `TASKS` again to examine the running tasks.
+    if let Some(task) = get_task(task_id) {
+        task.wake();
+    }
 }
 
 pub fn get_tasks() -> Vec<Arc<Task>> {

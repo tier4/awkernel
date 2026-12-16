@@ -5,21 +5,27 @@ It is defined in [awkernel_lib/src/interrupt.rs](https://github.com/tier4/awkern
 
 ```rust
 pub trait InterruptController: Sync + Send {
-    fn enable_irq(&mut self, irq: u16);
-    fn disable_irq(&mut self, irq: u16);
+    /// Enable the interrupt.
+    fn enable_irq(&mut self, irq: u16) -> Result<(), &'static str>;
+
+    /// Disable the interrupt.
+    fn disable_irq(&mut self, irq: u16) -> Result<(), &'static str>;
+
     fn pending_irqs(&self) -> Box<dyn Iterator<Item = u16>>;
 
     /// Send an inter-process interrupt to `target` CPU.
-    fn send_ipi(&mut self, irq: u16, cpu_id: u32);
+    fn send_ipi(&mut self, irq: u16, cpu_id: u32) -> Result<(), &'static str>;
 
     /// Send an inter-process interrupt to all CPUs.
-    fn send_ipi_broadcast(&mut self, irq: u16);
+    fn send_ipi_broadcast(&mut self, irq: u16) -> Result<(), &'static str>;
 
     /// Send an inter-process interrupt to all CPUs except the sender CPU.
-    fn send_ipi_broadcast_without_self(&mut self, irq: u16);
+    fn send_ipi_broadcast_without_self(&mut self, irq: u16) -> Result<(), &'static str>;
 
     /// Initialization for non-primary core.
-    fn init_non_primary(&mut self) {}
+    fn init_non_primary(&mut self) -> Result<(), &'static str> {
+        Ok(())
+    }
 
     /// End of interrupt.
     /// This will be used by only x86_64.
@@ -49,6 +55,14 @@ pub trait InterruptController: Sync + Send {
 }
 ```
 
+The methods of `InterruptController` are called with the lock of the interrupt controller held,
+so they must not use `log`.
+The buffered logger wakes its task, and waking a task can call `send_ipi`,
+which locks the interrupt controller again on the same CPU and deadlocks.
+Return an error instead, and the caller logs it after releasing the lock.
+The errors of `send_ipi*` must not be logged even after that if the caller may be called by the logger,
+because the logger calls `send_ipi` with its own lock held.
+
 Some related functions are defined in [awkernel_lib/src/interrupt.rs](https://github.com/tier4/awkernel/blob/main/awkernel_lib/src/interrupt.rs) as follows.
 
 |  function             | description |
@@ -57,9 +71,9 @@ Some related functions are defined in [awkernel_lib/src/interrupt.rs](https://gi
 | `fn get_handlers() -> BTreeMap<u16, Cow<'static, str>>` | Return the list of IRQs and their handlers. |
 | `fn enable_irq(irq: u16)` | Enable the interrupt. |
 | `fn disable_irq(irq: u16)` | Disable the interrupt. |
-| `fn send_ipi(irq: u16, cpu_id: u32)` | Send an inter-process interrupt to `cpu_id` CPU. |
-| `fn send_ipi_broadcast(irq: u16)` | Send an inter-process interrupt to all CPUs. |
-| `fn send_ipi_broadcast_without_self(irq: u16)` | Send an inter-process interrupt to all CPUs except the sender CPU. |
+| `fn send_ipi(irq: u16, target: u32) -> Result<(), &'static str>` | Send an inter-process interrupt to `target` CPU. |
+| `fn send_ipi_broadcast(irq: u16) -> Result<(), &'static str>` | Send an inter-process interrupt to all CPUs. |
+| `fn send_ipi_broadcast_without_self(irq: u16) -> Result<(), &'static str>` | Send an inter-process interrupt to all CPUs except the sender CPU. |
 | `fn register_handler_pcie_msi<F>(...) -> Result<IRQ, &'static str>` | Register a handler for PCIe MSI or MSI-X interrupt. |
 | `fn handle_irq(irq: u16)` | Handle the interrupt. |
 | `fn handle_irqs()` | Handle all pending interrupts. |
@@ -254,10 +268,11 @@ supervisor-mode context), where the hart ID is read from the `mhartid` CSR.
 
 ```rust
 impl InterruptController for RiscvPlic {
-    fn enable_irq(&mut self, irq: u16) {
+    fn enable_irq(&mut self, irq: u16) -> Result<(), &'static str> {
         self.set_priority(irq, 1);
         let context = self.get_supervisor_context();
         self.enable_interrupt(context, irq);
+        Ok(())
     }
 
     fn pending_irqs(&self) -> Box<dyn Iterator<Item = u16>> {
