@@ -160,14 +160,15 @@ impl SleepCpu for SleepCpuNoStd {
                         .is_ok()
                     {
                         let irq = crate::interrupt::get_wakeup_irq();
-                        crate::interrupt::send_ipi(irq, cpu_id as u32);
+                        // The error is not logged, because the logger can be the caller.
+                        let _ = crate::interrupt::send_ipi(irq, cpu_id as u32);
                         return true;
                     }
                 }
                 x if x == SleepTag::Waking as u32 => {
                     // wake-up already pending
                     let irq = crate::interrupt::get_wakeup_irq();
-                    crate::interrupt::send_ipi(irq, cpu_id as u32);
+                    let _ = crate::interrupt::send_ipi(irq, cpu_id as u32);
                     return false;
                 }
                 x if x == SleepTag::Continue as u32 => {

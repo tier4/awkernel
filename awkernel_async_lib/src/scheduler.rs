@@ -363,7 +363,10 @@ fn claim_victim(
 fn send_preemption_request(cpu_id: usize) {
     let preempt_irq = awkernel_lib::interrupt::get_preempt_irq();
     set_need_preemption(cpu_id);
-    awkernel_lib::interrupt::send_ipi(preempt_irq, cpu_id as u32);
+
+    // The error is not logged, because the logger can be the caller. A missing
+    // interrupt controller is reported by `interrupt::sanity_check()`.
+    let _ = awkernel_lib::interrupt::send_ipi(preempt_irq, cpu_id as u32);
 }
 
 /// # Implementing a clustered scheduler

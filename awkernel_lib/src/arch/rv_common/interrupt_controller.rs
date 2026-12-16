@@ -30,27 +30,33 @@ impl interrupt::InterruptController for InterruptController {
     #[inline]
     fn enable_irq(&mut self, irq: u16) -> Result<(), &'static str> {
         match irq {
-            0 => self.clint.enable_soft_interrupt(),
+            0 => {
+                self.clint.enable_soft_interrupt();
+                Ok(())
+            }
             _ => {
                 let context = cpu_id() as u16; // TODO: support S-mode contexts
-                let _ = self.plic.enable_interrupt(context, irq);
+                self.plic
+                    .enable_interrupt(context, irq)
+                    .map_err(|e| e.description())
             }
         }
-
-        Ok(())
     }
 
     #[inline]
     fn disable_irq(&mut self, irq: u16) -> Result<(), &'static str> {
         match irq {
-            0 => self.clint.disable_soft_interrupt(),
+            0 => {
+                self.clint.disable_soft_interrupt();
+                Ok(())
+            }
             _ => {
                 let context = cpu_id() as u16; // TODO: support S-mode contexts
-                let _ = self.plic.disable_interrupt(context, irq);
+                self.plic
+                    .disable_interrupt(context, irq)
+                    .map_err(|e| e.description())
             }
         }
-
-        Ok(())
     }
 
     #[inline]
@@ -69,31 +75,33 @@ impl interrupt::InterruptController for InterruptController {
     }
 
     #[inline]
-    fn send_ipi(&mut self, irq: u16, cpu_id: u32) {
+    fn send_ipi(&mut self, irq: u16, cpu_id: u32) -> Result<(), &'static str> {
         if irq == 0 {
-            if let Err(e) = self.clint.set_soft_interrupt(cpu_id as _) {
-                log::warn!("Failed to send IPI to CPU {}: {:?}", cpu_id, e);
-            }
+            self.clint
+                .set_soft_interrupt(cpu_id as _)
+                .or(Err("CLINT: the hart ID is invalid."))
         } else {
-            log::warn!("PLIC does not support sending IPIs, ignoring IRQ {}", irq);
+            Err("PLIC does not support sending IPIs.")
         }
     }
 
     #[inline]
-    fn send_ipi_broadcast(&mut self, irq: u16) {
+    fn send_ipi_broadcast(&mut self, irq: u16) -> Result<(), &'static str> {
         if irq == 0 {
             self.clint.set_soft_interrupt_broadcast();
+            Ok(())
         } else {
-            log::warn!("PLIC does not support sending IPIs, ignoring IRQ {}", irq);
+            Err("PLIC does not support sending IPIs.")
         }
     }
 
     #[inline]
-    fn send_ipi_broadcast_without_self(&mut self, irq: u16) {
+    fn send_ipi_broadcast_without_self(&mut self, irq: u16) -> Result<(), &'static str> {
         if irq == 0 {
             self.clint.set_soft_interrupt_broadcast_without_self();
+            Ok(())
         } else {
-            log::warn!("PLIC does not support sending IPIs, ignoring IRQ {}", irq);
+            Err("PLIC does not support sending IPIs.")
         }
     }
 

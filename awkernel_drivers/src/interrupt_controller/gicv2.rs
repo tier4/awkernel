@@ -229,7 +229,7 @@ impl InterruptController for GICv2 {
         Box::new(self.iter())
     }
 
-    fn init_non_primary(&mut self) {
+    fn init_non_primary(&mut self) -> Result<(), &'static str> {
         // Disable.
         registers::GICC_CTLR.write(registers::GiccCtlrNonSecure::empty(), self.gicc_base);
 
@@ -255,22 +255,30 @@ impl InterruptController for GICv2 {
 
         // Enable the CPU interface.
         registers::GICC_CTLR.write(registers::GiccCtlrNonSecure::ENABLE_GRP1, self.gicc_base);
+
+        Ok(())
     }
 
-    fn send_ipi(&mut self, irq: u16, cpu_id: u32) {
+    fn send_ipi(&mut self, irq: u16, cpu_id: u32) -> Result<(), &'static str> {
         let value =
             registers::GIDG_SGIR_TARGET_LIST | 1 << ((cpu_id & 0xff) + 16) | (irq as u32 & 0x0f);
         registers::GICD_SGIR.write(value, self.gicd_base);
+
+        Ok(())
     }
 
-    fn send_ipi_broadcast(&mut self, irq: u16) {
+    fn send_ipi_broadcast(&mut self, irq: u16) -> Result<(), &'static str> {
         let value = registers::GIDG_SGIR_TARGET_LIST | (0xff << 16) | (irq as u32 & 0x0f);
         registers::GICD_SGIR.write(value, self.gicd_base);
+
+        Ok(())
     }
 
-    fn send_ipi_broadcast_without_self(&mut self, irq: u16) {
+    fn send_ipi_broadcast_without_self(&mut self, irq: u16) -> Result<(), &'static str> {
         let value = registers::GIDG_SGIR_TARGET_ALL_EXCEPT_SELF | (irq as u32 & 0x0f);
         registers::GICD_SGIR.write(value, self.gicd_base);
+
+        Ok(())
     }
 
     fn irq_range(&self) -> (u16, u16) {

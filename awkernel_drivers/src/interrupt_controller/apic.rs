@@ -107,17 +107,14 @@ pub trait Apic {
         delivery_mode: registers::DeliveryMode,
         vector: u8,
     );
-    fn validate_and_convert_irq(&self, irq: u16) -> Option<u8> {
+    fn validate_and_convert_irq(&self, irq: u16) -> Result<u8, &'static str> {
         let lower_bound = 32;
         let upper_bound = u8::MAX as u16;
         if irq < lower_bound || irq > upper_bound {
-            log::warn!(
-                "Failed to send IRQ #{irq}, because it is smaller than {lower_bound} or greater than {upper_bound}."
-            );
-            return None;
+            return Err("APIC: the IRQ is smaller than 32 or greater than 255.");
         }
 
-        Some(irq as u8)
+        Ok(irq as u8)
     }
 
     fn write_timer_div(&mut self, div: u32);
@@ -337,52 +334,56 @@ impl InterruptController for Xapic {
     }
 
     /// Send an inter-process interrupt to `target` CPU.
-    fn send_ipi(&mut self, irq: u16, cpu_id: u32) {
+    fn send_ipi(&mut self, irq: u16, cpu_id: u32) -> Result<(), &'static str> {
         let Some(dst) = awkernel_lib::arch::x86_64::cpu::cpu_id_to_raw_cpu_id(cpu_id as usize)
         else {
-            return;
+            return Err("APIC: the CPU ID is invalid.");
         };
 
-        if let Some(vector) = self.validate_and_convert_irq(irq) {
-            self.interrupt(
-                dst as u32,
-                registers::DestinationShorthand::NoShorthand,
-                registers::IcrFlags::empty(),
-                registers::DeliveryMode::Fixed,
-                vector,
-            );
-        }
+        let vector = self.validate_and_convert_irq(irq)?;
+        self.interrupt(
+            dst as u32,
+            registers::DestinationShorthand::NoShorthand,
+            registers::IcrFlags::empty(),
+            registers::DeliveryMode::Fixed,
+            vector,
+        );
+
+        Ok(())
     }
 
     /// Send an inter-process interrupt to all CPUs.
-    fn send_ipi_broadcast(&mut self, irq: u16) {
-        if let Some(vector) = self.validate_and_convert_irq(irq) {
-            self.interrupt(
-                0,
-                registers::DestinationShorthand::AllIncludingSelf,
-                registers::IcrFlags::empty(),
-                registers::DeliveryMode::Fixed,
-                vector,
-            )
-        }
+    fn send_ipi_broadcast(&mut self, irq: u16) -> Result<(), &'static str> {
+        let vector = self.validate_and_convert_irq(irq)?;
+        self.interrupt(
+            0,
+            registers::DestinationShorthand::AllIncludingSelf,
+            registers::IcrFlags::empty(),
+            registers::DeliveryMode::Fixed,
+            vector,
+        );
+
+        Ok(())
     }
 
     /// Send an inter-process interrupt to all CPUs except the sender CPU.
-    fn send_ipi_broadcast_without_self(&mut self, irq: u16) {
-        if let Some(vector) = self.validate_and_convert_irq(irq) {
-            self.interrupt(
-                0,
-                registers::DestinationShorthand::AllExcludingSelf,
-                registers::IcrFlags::empty(),
-                registers::DeliveryMode::Fixed,
-                vector,
-            )
-        }
+    fn send_ipi_broadcast_without_self(&mut self, irq: u16) -> Result<(), &'static str> {
+        let vector = self.validate_and_convert_irq(irq)?;
+        self.interrupt(
+            0,
+            registers::DestinationShorthand::AllExcludingSelf,
+            registers::IcrFlags::empty(),
+            registers::DeliveryMode::Fixed,
+            vector,
+        );
+
+        Ok(())
     }
 
     /// Initialization for non-primary core.
-    fn init_non_primary(&mut self) {
+    fn init_non_primary(&mut self) -> Result<(), &'static str> {
         // Nothing to do.
+        Ok(())
     }
 
     fn eoi(&mut self) {
@@ -461,45 +462,48 @@ impl InterruptController for X2Apic {
         unimplemented!("`pending_irqs` is not yet implemented in x2APIC.");
     }
 
-    fn send_ipi(&mut self, irq: u16, cpu_id: u32) {
+    fn send_ipi(&mut self, irq: u16, cpu_id: u32) -> Result<(), &'static str> {
         let Some(dst) = awkernel_lib::arch::x86_64::cpu::cpu_id_to_raw_cpu_id(cpu_id as usize)
         else {
-            return;
+            return Err("APIC: the CPU ID is invalid.");
         };
 
-        if let Some(vector) = self.validate_and_convert_irq(irq) {
-            self.interrupt(
-                dst as u32,
-                registers::DestinationShorthand::NoShorthand,
-                registers::IcrFlags::empty(),
-                registers::DeliveryMode::Fixed,
-                vector,
-            );
-        }
+        let vector = self.validate_and_convert_irq(irq)?;
+        self.interrupt(
+            dst as u32,
+            registers::DestinationShorthand::NoShorthand,
+            registers::IcrFlags::empty(),
+            registers::DeliveryMode::Fixed,
+            vector,
+        );
+
+        Ok(())
     }
 
-    fn send_ipi_broadcast(&mut self, irq: u16) {
-        if let Some(vector) = self.validate_and_convert_irq(irq) {
-            self.interrupt(
-                0xFFFF_FFFF,
-                registers::DestinationShorthand::AllIncludingSelf,
-                registers::IcrFlags::empty(),
-                registers::DeliveryMode::Fixed,
-                vector,
-            )
-        }
+    fn send_ipi_broadcast(&mut self, irq: u16) -> Result<(), &'static str> {
+        let vector = self.validate_and_convert_irq(irq)?;
+        self.interrupt(
+            0xFFFF_FFFF,
+            registers::DestinationShorthand::AllIncludingSelf,
+            registers::IcrFlags::empty(),
+            registers::DeliveryMode::Fixed,
+            vector,
+        );
+
+        Ok(())
     }
 
-    fn send_ipi_broadcast_without_self(&mut self, irq: u16) {
-        if let Some(vector) = self.validate_and_convert_irq(irq) {
-            self.interrupt(
-                0xFFFF_FFFF,
-                registers::DestinationShorthand::AllExcludingSelf,
-                registers::IcrFlags::empty(),
-                registers::DeliveryMode::Fixed,
-                vector,
-            )
-        }
+    fn send_ipi_broadcast_without_self(&mut self, irq: u16) -> Result<(), &'static str> {
+        let vector = self.validate_and_convert_irq(irq)?;
+        self.interrupt(
+            0xFFFF_FFFF,
+            registers::DestinationShorthand::AllExcludingSelf,
+            registers::IcrFlags::empty(),
+            registers::DeliveryMode::Fixed,
+            vector,
+        );
+
+        Ok(())
     }
 
     fn irq_range(&self) -> (u16, u16) {
@@ -514,8 +518,9 @@ impl InterruptController for X2Apic {
         (64, 253)
     }
 
-    fn init_non_primary(&mut self) {
+    fn init_non_primary(&mut self) -> Result<(), &'static str> {
         // Nothing to do.
+        Ok(())
     }
 
     fn eoi(&mut self) {

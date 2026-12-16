@@ -1,8 +1,9 @@
-//! | IRQ#     |             |
-//! |----------|-------------|
-//! |  0 -  31 | Mailbox0    |
-//! | 32 -  64 | IRQ Basic   |
-//! | 64 - 127 | IRQ1 / IRQ1 |
+//! | IRQ#     |           |
+//! |----------|-----------|
+//! |  0 -  31 | Mailbox0  |
+//! | 32 -  63 | IRQ Basic |
+//! | 64 -  95 | IRQ1      |
+//! | 96 - 127 | IRQ2      |
 
 use alloc::boxed::Box;
 use awkernel_lib::interrupt::InterruptController;
@@ -121,30 +122,36 @@ impl InterruptController for BCM2835IntCtrl {
         Box::new(self.iter())
     }
 
-    fn send_ipi(&mut self, irq: u16, cpu_id: u32) {
+    fn send_ipi(&mut self, irq: u16, cpu_id: u32) -> Result<(), &'static str> {
         assert!(irq < 32);
 
         registers::MAILBOX0_WRITE_SET
             .write(1 << irq as u32, self.local_base + 16 * (cpu_id as usize));
+
+        Ok(())
     }
 
-    fn send_ipi_broadcast(&mut self, irq: u16) {
+    fn send_ipi_broadcast(&mut self, irq: u16) -> Result<(), &'static str> {
         for i in 0..awkernel_lib::cpu::num_cpu() {
-            self.send_ipi(irq, i as u32);
+            self.send_ipi(irq, i as u32)?;
         }
+
+        Ok(())
     }
 
-    fn send_ipi_broadcast_without_self(&mut self, irq: u16) {
+    fn send_ipi_broadcast_without_self(&mut self, irq: u16) -> Result<(), &'static str> {
         let cpu_id = awkernel_lib::cpu::cpu_id();
 
         for i in 0..awkernel_lib::cpu::num_cpu() {
             if i != cpu_id {
-                self.send_ipi(irq, i as u32);
+                self.send_ipi(irq, i as u32)?;
             }
         }
+
+        Ok(())
     }
 
-    fn init_non_primary(&mut self) {
+    fn init_non_primary(&mut self) -> Result<(), &'static str> {
         let cpu_id = awkernel_lib::cpu::cpu_id();
 
         registers::MAILBOX0_READ_AND_CLEAR.write(!0, self.local_base + cpu_id * 16);
@@ -153,6 +160,8 @@ impl InterruptController for BCM2835IntCtrl {
             registers::MailboxControl::Mailbox0IRQ,
             self.local_base + cpu_id * 4,
         );
+
+        Ok(())
     }
 
     fn irq_range(&self) -> (u16, u16) {
