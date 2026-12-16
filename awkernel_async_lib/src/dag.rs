@@ -945,6 +945,10 @@ fn dag_job_timing(dag_info: &DagInfo, state: State) -> JobTimingSnapshot {
 ///
 /// Panics if the DAG does not exist, has no node `dag_info.node_id`, or has no sink relative
 /// deadline, or the source releases a job without an interval tick target.
+#[cfg_attr(
+    not(any(feature = "sched_edf", feature = "sched_gedf")),
+    allow(dead_code)
+)]
 pub(crate) fn calculate_and_update_dag_deadline(
     dag_info: &DagInfo,
     wake_time: u64,
@@ -956,6 +960,7 @@ pub(crate) fn calculate_and_update_dag_deadline(
 /// Keep the real deadline separate from the latest-finish ordering key.
 /// If the job or timing is unavailable, or the key overflows, order by the
 /// real deadline until explicit error reporting is supported.
+#[cfg_attr(not(feature = "sched_llft"), allow(dead_code))]
 pub(crate) fn calculate_dag_latest_finish_priority(
     dag_info: &DagInfo,
     wake_time: u64,
@@ -2179,7 +2184,7 @@ mod tests {
                 "timing_source".into(),
                 || (1,),
                 alloc::vec![source_topic.clone()],
-                SchedulerType::PrioritizedFIFO(0),
+                SchedulerType::system_default(0),
                 Duration::from_millis(100),
                 Some(Duration::from_millis(50)),
             )
@@ -2189,7 +2194,7 @@ mod tests {
                 |value| value,
                 alloc::vec![source_topic],
                 alloc::vec![sink_topic.clone()],
-                SchedulerType::PrioritizedFIFO(0),
+                SchedulerType::system_default(0),
                 Some(Duration::from_millis(40)),
             )
             .await;
@@ -2197,7 +2202,7 @@ mod tests {
                 "timing_sink".into(),
                 |_| {},
                 alloc::vec![sink_topic],
-                SchedulerType::PrioritizedFIFO(0),
+                SchedulerType::system_default(0),
                 Duration::from_millis(100),
                 Some(Duration::from_millis(30)),
             )

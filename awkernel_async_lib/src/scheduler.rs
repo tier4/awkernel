@@ -1,14 +1,17 @@
 //! Define types and trait for the Awkernel scheduler.
 //! This module contains `SleepingTasks` for sleeping.
+//!
+//! Each scheduler is compiled only if its cargo feature `sched_*` is enabled.
+//! A disabled scheduler has no variant in [`SchedulerType`], so using it is a
+//! compile error. The scheduler of panicked tasks is always compiled.
 
 use core::sync::atomic::Ordering;
 use core::time::Duration;
 
 use crate::{
     task::{
-        clear_preemption_request, get_current_task, get_scheduler_type_by_task_id, get_task,
-        get_task_running, set_current_task, set_need_preemption, PriorityValue, State, Task,
-        TaskInfo, NUM_TASK_IN_QUEUE,
+        clear_preemption_request, get_task, get_task_running, set_current_task,
+        set_need_preemption, PriorityValue, State, Task, TaskInfo, NUM_TASK_IN_QUEUE,
     },
     time::Instant,
 };
@@ -22,13 +25,40 @@ use awkernel_lib::{
 #[cfg(not(feature = "std"))]
 use alloc::boxed::Box;
 
+#[cfg(any(feature = "sched_edf", feature = "sched_llft"))]
 mod clustered;
+#[cfg(feature = "sched_edf")]
 mod edf;
+#[cfg(feature = "sched_gedf")]
 mod gedf;
+#[cfg(feature = "sched_llft")]
 mod llft;
 pub(super) mod panicked;
+#[cfg(feature = "sched_prioritized_fifo")]
 mod prioritized_fifo;
+#[cfg(feature = "sched_prioritized_rr")]
 mod prioritized_rr;
+
+#[cfg(not(any(
+    feature = "sched_edf",
+    feature = "sched_llft",
+    feature = "sched_gedf",
+    feature = "sched_prioritized_fifo",
+    feature = "sched_prioritized_rr"
+)))]
+compile_error!(
+    "No scheduler is enabled. Enable at least one `sched_*` feature of awkernel_async_lib, or `sched_all`."
+);
+
+// `PriorityInfo` has only 24 bits for the priority of a task on 32-bit
+// targets, which cannot hold an absolute deadline.
+#[cfg(all(
+    target_pointer_width = "32",
+    not(any(feature = "sched_prioritized_fifo", feature = "sched_prioritized_rr"))
+))]
+compile_error!(
+    "The deadline-based schedulers do not work on 32-bit targets. Enable `sched_prioritized_fifo` or `sched_prioritized_rr`."
+);
 
 static SLEEPING: Mutex<SleepingTasks> = Mutex::new(SleepingTasks::new());
 
@@ -37,6 +67,7 @@ static SLEEPING: Mutex<SleepingTasks> = Mutex::new(SleepingTasks::new());
 /// 0 is the lowest priority and 31 is the highest priority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchedulerType {
+    #[cfg(feature = "sched_edf")]
     /// Earliest Deadline First (EDF): `(relative_deadline, cpu_set)`.
     ///
     /// `cpu_set` is the set of cores the task may run on. It is normalized at
@@ -49,60 +80,143 @@ pub enum SchedulerType {
     /// `CpuSet::all()` gives global EDF, and a one-core set gives
     /// partitioned EDF.
     EDF(u64, CpuSet),
+    #[cfg(feature = "sched_llft")]
     /// Least Latest Finish Time (LLFT): `(relative_deadline, cpu_set)`.
     ///
     /// DAG tasks are ordered by their estimated latest finish; standalone
     /// tasks use their relative deadline in microseconds. Affinity is
     /// normalized in the same way as for EDF.
     LLFT(u64, CpuSet),
+    #[cfg(feature = "sched_gedf")]
     /// Global Earliest Deadline First (GEDF): `relative_deadline`.
     ///
     /// Every worker core may run the task. It orders tasks as
     /// `EDF(relative_deadline, CpuSet::all())` does, but it has its own run
     /// queue without CPU affinity, and a lower scheduler priority.
     GEDF(u64),
+    #[cfg(feature = "sched_prioritized_fifo")]
     PrioritizedFIFO(u8),
+    #[cfg(feature = "sched_prioritized_rr")]
     PrioritizedRR(u8),
     Panicked,
 }
 
 impl SchedulerType {
     pub const fn equals(&self, other: &Self) -> bool {
-        matches!(
-            (self, other),
-            (SchedulerType::EDF(_, _), SchedulerType::EDF(_, _))
-                | (SchedulerType::LLFT(_, _), SchedulerType::LLFT(_, _))
-                | (SchedulerType::GEDF(_), SchedulerType::GEDF(_))
-                | (
-                    SchedulerType::PrioritizedFIFO(_),
-                    SchedulerType::PrioritizedFIFO(_)
-                )
-                | (
-                    SchedulerType::PrioritizedRR(_),
-                    SchedulerType::PrioritizedRR(_)
-                )
-                | (SchedulerType::Panicked, SchedulerType::Panicked)
-        )
+        match self {
+            #[cfg(feature = "sched_edf")]
+            SchedulerType::EDF(_, _) => matches!(other, SchedulerType::EDF(_, _)),
+            #[cfg(feature = "sched_llft")]
+            SchedulerType::LLFT(_, _) => matches!(other, SchedulerType::LLFT(_, _)),
+            #[cfg(feature = "sched_gedf")]
+            SchedulerType::GEDF(_) => matches!(other, SchedulerType::GEDF(_)),
+            #[cfg(feature = "sched_prioritized_fifo")]
+            SchedulerType::PrioritizedFIFO(_) => matches!(other, SchedulerType::PrioritizedFIFO(_)),
+            #[cfg(feature = "sched_prioritized_rr")]
+            SchedulerType::PrioritizedRR(_) => matches!(other, SchedulerType::PrioritizedRR(_)),
+            SchedulerType::Panicked => matches!(other, SchedulerType::Panicked),
+        }
+    }
+
+    /// Return the scheduler for the tasks of the system, such as the main task
+    /// and the services, which must run whichever schedulers are enabled.
+    ///
+    /// `priority` is between 0 (lowest) and 31 (highest). This is the first
+    /// enabled scheduler of PrioritizedFIFO, PrioritizedRR, GEDF, EDF, and
+    /// LLFT. The deadline-based schedulers have no fixed priority, so they get
+    /// a relative deadline that is shorter for a higher priority: from 100 ms
+    /// for 31 to 3.2 s for 0.
+    pub const fn system_default(priority: u8) -> Self {
+        #[cfg(feature = "sched_prioritized_fifo")]
+        return SchedulerType::PrioritizedFIFO(priority);
+
+        #[cfg(all(
+            feature = "sched_prioritized_rr",
+            not(feature = "sched_prioritized_fifo")
+        ))]
+        return SchedulerType::PrioritizedRR(priority);
+
+        #[cfg(not(any(feature = "sched_prioritized_fifo", feature = "sched_prioritized_rr")))]
+        {
+            let relative_deadline = system_relative_deadline(priority);
+
+            #[cfg(feature = "sched_gedf")]
+            return SchedulerType::GEDF(relative_deadline);
+
+            #[cfg(all(feature = "sched_edf", not(feature = "sched_gedf")))]
+            return SchedulerType::EDF(relative_deadline, CpuSet::all());
+
+            #[cfg(all(
+                feature = "sched_llft",
+                not(any(feature = "sched_gedf", feature = "sched_edf"))
+            ))]
+            return SchedulerType::LLFT(relative_deadline, CpuSet::all());
+        }
+    }
+
+    /// Return the priority of a fixed-priority scheduler, i.e. PrioritizedFIFO
+    /// or PrioritizedRR. Returns `None` for all other scheduler variants.
+    pub(crate) const fn fixed_priority(&self) -> Option<u8> {
+        match self {
+            #[cfg(feature = "sched_prioritized_fifo")]
+            SchedulerType::PrioritizedFIFO(priority) => Some(*priority),
+            #[cfg(feature = "sched_prioritized_rr")]
+            SchedulerType::PrioritizedRR(priority) => Some(*priority),
+            _ => None,
+        }
     }
 
     /// Return the CPU affinity set for a clustered scheduler.
     ///
     /// Returns `Some(set)` where `set` is the set of CPU cores (`1..num_cpu()`) the task
     /// may run on. Returns `None` for all other scheduler variants.
+    ///
+    /// Update this function and `with_cpu_set` when adding a new clustered
+    /// scheduler; this is the single source of truth for `is_clustered`.
     pub const fn cpu_set(&self) -> Option<CpuSet> {
         match self {
-            SchedulerType::EDF(_, set) | SchedulerType::LLFT(_, set) => Some(*set),
+            #[cfg(feature = "sched_edf")]
+            SchedulerType::EDF(_, set) => Some(*set),
+            #[cfg(feature = "sched_llft")]
+            SchedulerType::LLFT(_, set) => Some(*set),
             _ => None,
         }
     }
 
-    /// True if this is a clustered scheduler, i.e. one whose tasks carry a
-    /// CPU affinity set. Update this function when adding a new clustered
-    /// scheduler; it is the single source of truth for the clustered prefix
-    /// of `PRIORITY_LIST`.
-    pub const fn is_clustered(&self) -> bool {
-        matches!(self, SchedulerType::EDF(_, _) | SchedulerType::LLFT(_, _))
+    /// Replace the CPU affinity set of a clustered scheduler. The other
+    /// scheduler variants are returned as they are.
+    #[cfg_attr(
+        not(any(feature = "sched_edf", feature = "sched_llft")),
+        allow(unused_variables)
+    )]
+    pub(crate) const fn with_cpu_set(self, cpu_set: CpuSet) -> Self {
+        match self {
+            #[cfg(feature = "sched_edf")]
+            SchedulerType::EDF(deadline, _) => SchedulerType::EDF(deadline, cpu_set),
+            #[cfg(feature = "sched_llft")]
+            SchedulerType::LLFT(deadline, _) => SchedulerType::LLFT(deadline, cpu_set),
+            other => other,
+        }
     }
+
+    /// True if this is a clustered scheduler, i.e. one whose tasks carry a
+    /// CPU affinity set. The clustered schedulers form the prefix of
+    /// `PRIORITY_LIST`.
+    pub const fn is_clustered(&self) -> bool {
+        self.cpu_set().is_some()
+    }
+}
+
+/// The relative deadline in microseconds that `SchedulerType::system_default`
+/// uses for `priority`.
+#[cfg(any(
+    test,
+    not(any(feature = "sched_prioritized_fifo", feature = "sched_prioritized_rr"))
+))]
+const fn system_relative_deadline(priority: u8) -> u64 {
+    const UNIT: u64 = 100_000;
+    let highest = awkernel_lib::priority_queue::HIGHEST_PRIORITY;
+    (highest.saturating_sub(priority) as u64 + 1) * UNIT
 }
 
 /// # Priority
@@ -121,11 +235,18 @@ impl SchedulerType {
 ///   - Prioritized Round-Robin scheduler.
 /// - The lowest priority.
 ///   - Panicked scheduler.
-static PRIORITY_LIST: [SchedulerType; 6] = [
+///
+/// The disabled schedulers are left out, and the order of the others is kept.
+static PRIORITY_LIST: &[SchedulerType] = &[
+    #[cfg(feature = "sched_edf")]
     SchedulerType::EDF(0, CpuSet::empty()),
+    #[cfg(feature = "sched_llft")]
     SchedulerType::LLFT(0, CpuSet::empty()),
+    #[cfg(feature = "sched_gedf")]
     SchedulerType::GEDF(0),
+    #[cfg(feature = "sched_prioritized_fifo")]
     SchedulerType::PrioritizedFIFO(0),
+    #[cfg(feature = "sched_prioritized_rr")]
     SchedulerType::PrioritizedRR(0),
     SchedulerType::Panicked,
 ];
@@ -413,6 +534,13 @@ pub(crate) trait Scheduler {
     ///
     /// A scheduler whose tasks must never be taken that way returns
     /// [`ConditionalNext::Empty`].
+    ///
+    /// Only the preemption and the tick of the PrioritizedRR scheduler use
+    /// this.
+    #[cfg_attr(
+        all(feature = "no_preempt", not(feature = "sched_prioritized_rr")),
+        allow(dead_code)
+    )]
     fn get_next_if(&self, pred: &dyn Fn(PriorityValue) -> bool) -> ConditionalNext;
 
     /// Dequeue the entry `key` of the run queue, which made a claim on the
@@ -603,10 +731,16 @@ pub(crate) fn get_next_task_if(pred: impl Fn(PriorityValue) -> bool) -> Option<A
 }
 
 /// True if `task` is a PrioritizedRR task that has used up its time quantum.
-#[cfg(not(feature = "no_preempt"))]
+#[cfg(all(not(feature = "no_preempt"), feature = "sched_prioritized_rr"))]
 pub(crate) fn rr_quantum_expired(task: &Task) -> bool {
     matches!(task.scheduler_name(), SchedulerType::PrioritizedRR(_))
         && prioritized_rr::SCHEDULER.quantum_expired(task)
+}
+
+/// No task has a time quantum without the PrioritizedRR scheduler.
+#[cfg(all(not(feature = "no_preempt"), not(feature = "sched_prioritized_rr")))]
+pub(crate) fn rr_quantum_expired(_task: &Task) -> bool {
+    false
 }
 
 /// Return the priority of the task that `get_next_task()` would return on
@@ -617,6 +751,7 @@ pub(crate) fn rr_quantum_expired(task: &Task) -> bool {
 ///
 /// `GLOBAL_WAKE_GET_MUTEX` must be held by the caller, which `_state`
 /// witnesses.
+#[cfg(feature = "sched_prioritized_rr")]
 fn peek_next_task_priority(_state: &SchedState) -> Option<PriorityValue> {
     let head = core::cell::Cell::new(None);
 
@@ -655,6 +790,11 @@ fn start_running(task: &Task, task_info: &mut TaskInfo) {
 }
 
 /// A run queue without CPU affinity, as [`take_head_if`] uses it.
+#[cfg(any(
+    feature = "sched_gedf",
+    feature = "sched_prioritized_fifo",
+    feature = "sched_prioritized_rr"
+))]
 trait HeadQueue {
     /// Return the task at the head of the queue without removing it.
     fn head(&self) -> Option<&Arc<Task>>;
@@ -668,6 +808,11 @@ trait HeadQueue {
 ///
 /// Finished tasks at the head of the queue are discarded as `get_next()`
 /// does. The lock of the run queue must be held by the caller.
+#[cfg(any(
+    feature = "sched_gedf",
+    feature = "sched_prioritized_fifo",
+    feature = "sched_prioritized_rr"
+))]
 fn take_head_if(
     queue: &mut impl HeadQueue,
     pred: &dyn Fn(PriorityValue) -> bool,
@@ -708,10 +853,15 @@ fn take_head_if(
 /// matched.
 pub(crate) fn get_scheduler(sched_type: &SchedulerType) -> &'static dyn Scheduler {
     match sched_type {
+        #[cfg(feature = "sched_prioritized_fifo")]
         SchedulerType::PrioritizedFIFO(_) => &prioritized_fifo::SCHEDULER,
+        #[cfg(feature = "sched_prioritized_rr")]
         SchedulerType::PrioritizedRR(_) => &prioritized_rr::SCHEDULER,
+        #[cfg(feature = "sched_edf")]
         SchedulerType::EDF(_, _) => &edf::SCHEDULER,
+        #[cfg(feature = "sched_llft")]
         SchedulerType::LLFT(_, _) => &llft::SCHEDULER,
+        #[cfg(feature = "sched_gedf")]
         SchedulerType::GEDF(_) => &gedf::SCHEDULER,
         SchedulerType::Panicked => &panicked::SCHEDULER,
     }
@@ -736,10 +886,12 @@ pub const fn get_priority(sched_type: &SchedulerType) -> u8 {
 /// `take` has already been called, `Drop` is a no-op.
 ///
 /// [`take`]: ClusteredTask::take
+#[cfg(any(feature = "sched_edf", feature = "sched_llft"))]
 pub(crate) struct ClusteredTask<T> {
     inner: Option<T>,
 }
 
+#[cfg(any(feature = "sched_edf", feature = "sched_llft"))]
 impl<T> ClusteredTask<T> {
     pub(crate) fn new(inner: T) -> Self {
         crate::task::NUM_CLUSTERED_TASKS_IN_QUEUE.fetch_add(1, Ordering::Relaxed);
@@ -759,6 +911,7 @@ impl<T> ClusteredTask<T> {
     }
 }
 
+#[cfg(any(feature = "sched_edf", feature = "sched_llft"))]
 impl<T> Drop for ClusteredTask<T> {
     fn drop(&mut self) {
         // Decrement only if take() has not been called yet.
@@ -860,6 +1013,36 @@ pub(crate) fn sleep_until_task(sleep_handler: Box<dyn FnOnce() + Send>, next: In
     awkernel_lib::cpu::wake_cpu(0);
 }
 
+/// Request the rotation of each running PrioritizedRR task that has used up
+/// its time quantum. Returns the time after which this function must be
+/// called again, or `None` if no PrioritizedRR task is running.
+#[cfg(feature = "sched_prioritized_rr")]
+fn rotate_expired_tasks() -> Option<Duration> {
+    use crate::task::{get_current_task, get_scheduler_type_by_task_id};
+
+    if !PREEMPTION_ENABLED {
+        return None;
+    }
+
+    (1..num_cpu())
+        .filter_map(|cpu_id| {
+            let task_id = get_current_task(cpu_id)?;
+            match get_scheduler_type_by_task_id(task_id)? {
+                SchedulerType::PrioritizedRR(_) => {
+                    prioritized_rr::SCHEDULER.invoke_preemption_tick(cpu_id, task_id)
+                }
+                _ => None,
+            }
+        })
+        .min()
+}
+
+/// No task has a time quantum without the PrioritizedRR scheduler.
+#[cfg(not(feature = "sched_prioritized_rr"))]
+fn rotate_expired_tasks() -> Option<Duration> {
+    None
+}
+
 /// Wake executable tasks up.
 /// Waked tasks will be enqueued to their scheduler's queue.
 ///
@@ -872,23 +1055,7 @@ pub(crate) fn sleep_until_task(sleep_handler: Box<dyn FnOnce() + Send>, next: In
 /// If there are no sleeping tasks, this function returns `None`.
 pub fn wake_task() -> Option<Duration> {
     // Check whether each running task exceeds the time quantum.
-    let mut quantum_wait: Option<Duration> = None;
-
-    if PREEMPTION_ENABLED {
-        for cpu_id in 1..num_cpu() {
-            if let Some(task_id) = get_current_task(cpu_id) {
-                if let Some(SchedulerType::PrioritizedRR(_)) =
-                    get_scheduler_type_by_task_id(task_id)
-                {
-                    let wait = prioritized_rr::SCHEDULER.invoke_preemption_tick(cpu_id, task_id);
-                    quantum_wait = match (quantum_wait, wait) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (a, b) => a.or(b),
-                    };
-                }
-            }
-        }
-    }
+    let mut quantum_wait = rotate_expired_tasks();
 
     let mut node = MCSNode::new();
     let mut guard = SLEEPING.lock(&mut node);
@@ -908,5 +1075,55 @@ pub fn wake_task() -> Option<Duration> {
     match (guard.time_to_wait(), quantum_wait) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn priorities_follow_the_list() {
+        for pair in PRIORITY_LIST.windows(2) {
+            assert!(get_priority(&pair[0]) > get_priority(&pair[1]));
+        }
+        assert_eq!(get_priority(&SchedulerType::Panicked), 0);
+    }
+
+    #[cfg(all(
+        feature = "sched_llft",
+        feature = "sched_gedf",
+        feature = "sched_prioritized_fifo"
+    ))]
+    #[test]
+    fn gedf_is_between_llft_and_prioritized_fifo() {
+        let gedf = SchedulerType::GEDF(10);
+        assert!(gedf.equals(&SchedulerType::GEDF(20)));
+        assert!(!gedf.is_clustered());
+        assert!(get_priority(&SchedulerType::LLFT(0, CpuSet::empty())) > get_priority(&gedf));
+        assert!(get_priority(&gedf) > get_priority(&SchedulerType::PrioritizedFIFO(0)));
+    }
+
+    #[test]
+    fn system_default_is_an_enabled_scheduler() {
+        let scheduler = SchedulerType::system_default(3);
+        assert!(!scheduler.equals(&SchedulerType::Panicked));
+        assert!(get_scheduler(&scheduler)
+            .scheduler_name()
+            .equals(&scheduler));
+
+        #[cfg(feature = "sched_prioritized_fifo")]
+        assert_eq!(scheduler, SchedulerType::PrioritizedFIFO(3));
+        #[cfg(not(feature = "sched_prioritized_fifo"))]
+        assert!(scheduler
+            .fixed_priority()
+            .is_none_or(|priority| priority == 3));
+    }
+
+    #[test]
+    fn system_deadline_is_shorter_for_higher_priority() {
+        assert_eq!(system_relative_deadline(31), 100_000);
+        assert_eq!(system_relative_deadline(0), 3_200_000);
+        assert_eq!(system_relative_deadline(u8::MAX), 100_000);
     }
 }

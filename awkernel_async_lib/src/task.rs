@@ -147,6 +147,12 @@ pub struct TaskInfo {
     absolute_deadline: Option<u64>,
     need_sched: bool,
     panicked: bool,
+
+    /// Only the deadline-based schedulers read this.
+    #[cfg_attr(
+        not(any(feature = "sched_edf", feature = "sched_llft", feature = "sched_gedf")),
+        allow(dead_code)
+    )]
     pub(crate) dag_info: Option<DagInfo>,
 
     #[cfg(feature = "dvfs")]
@@ -294,13 +300,7 @@ impl Tasks {
                     } else {
                         masked
                     };
-                    scheduler_type = match scheduler_type {
-                        SchedulerType::EDF(deadline, _) => SchedulerType::EDF(deadline, normalized),
-                        SchedulerType::LLFT(deadline, _) => {
-                            SchedulerType::LLFT(deadline, normalized)
-                        }
-                        other => other,
-                    };
+                    scheduler_type = scheduler_type.with_cpu_set(normalized);
                     Some(normalized)
                 } else {
                     None
@@ -325,11 +325,9 @@ impl Tasks {
 
                 // Set the task priority.
                 // If the scheduler implements dynamic priority scheduling, the task priority will be updated later.
-                let task_priority = match scheduler_type {
-                    SchedulerType::PrioritizedFIFO(priority)
-                    | SchedulerType::PrioritizedRR(priority) => priority as u64,
-                    _ => MAX_TASK_PRIORITY,
-                };
+                let task_priority = scheduler_type
+                    .fixed_priority()
+                    .map_or(MAX_TASK_PRIORITY, u64::from);
 
                 let task = Task {
                     name,
@@ -442,7 +440,7 @@ pub fn inner_spawn(
     dag_info: Option<DagInfo>,
     #[cfg(feature = "dvfs")] freq: Option<u64>,
 ) -> u32 {
-    if let SchedulerType::PrioritizedFIFO(p) | SchedulerType::PrioritizedRR(p) = sched_type {
+    if let Some(p) = sched_type.fixed_priority() {
         if p > HIGHEST_PRIORITY {
             log::warn!(
                 "Task priority should be between 0 and {HIGHEST_PRIORITY}. It is addressed as {HIGHEST_PRIORITY}."

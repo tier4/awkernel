@@ -28,7 +28,7 @@ impl ClusteredOrdering for LeastLatestFinish {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sched_edf", feature = "sched_prioritized_fifo"))]
 mod tests {
     use super::*;
     use crate::scheduler::get_priority;

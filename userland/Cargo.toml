@@ -18,6 +18,7 @@ default-features = false
 
 [dependencies.awkernel_async_lib]
 path = "../awkernel_async_lib"
+default-features = false
 
 [dependencies.awkernel_services]
 path = "../applications/awkernel_services"
@@ -111,7 +112,18 @@ path = "../applications/tests/test_dvfs_task"
 optional = true
 
 [features]
-default = []
+default = ["sched_all"]
+
+# Schedulers (forwarded to the `awkernel_async_lib` crate). To select some of
+# them, disable the default features. An application enables the schedulers that
+# it uses by itself.
+sched_all = ["awkernel_async_lib/sched_all"]
+sched_edf = ["awkernel_async_lib/sched_edf"]
+sched_llft = ["awkernel_async_lib/sched_llft"]
+sched_gedf = ["awkernel_async_lib/sched_gedf"]
+sched_prioritized_fifo = ["awkernel_async_lib/sched_prioritized_fifo"]
+sched_prioritized_rr = ["awkernel_async_lib/sched_prioritized_rr"]
+
 perf = ["awkernel/perf", "awkernel_services/perf"]
 dvfs = ["awkernel_async_lib/dvfs", "awkernel_services/dvfs"]
 
