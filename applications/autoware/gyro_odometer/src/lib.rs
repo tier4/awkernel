@@ -123,12 +123,14 @@ impl GyroOdometerCore {
             self.output_frame,
         )?;
 
-        // In the original C++ implementation, angular_velocity_covariance is also transformed
-        // via transform_covariance() after transforming angular_velocity. This is omitted here
-        // because the TF used in evaluation is a fixed identity transform, so the result is the same.
+        // As in the reference, every queued sample's angular velocity covariance is replaced by
+        // `transform_covariance()` (the maximum of its three variances on all three diagonal
+        // entries, off-diagonals cleared). This is not a covariance rotation, and it changes the
+        // result even for an identity transform: diag(1, 2, 3) becomes diag(3, 3, 3).
         for gyro in &mut self.gyro_queue {
-            let transformed_angular_velocity = tf.rotate(&gyro.angular_velocity);
-            gyro.angular_velocity = transformed_angular_velocity;
+            gyro.angular_velocity = tf.rotate(&gyro.angular_velocity);
+            gyro.angular_velocity_covariance =
+                transform_covariance(&gyro.angular_velocity_covariance);
         }
 
         let mut vx_mean = 0.0;
@@ -444,6 +446,60 @@ mod tests {
 
         let result = core.process_imu_with_covariance(imu_with_cov);
         assert!(result.is_ok());
+    }
+
+    fn imu_with_angular_covariance(timestamp: u64, diag: [f64; 3]) -> ImuWithCovariance {
+        let mut imu = ImuWithCovariance::from_imu_msg(&generate_sample_imu());
+        imu.header.timestamp = timestamp;
+        imu.angular_velocity_covariance = [
+            diag[0], 0.0, 0.0, //
+            0.0, diag[1], 0.0, //
+            0.0, 0.0, diag[2],
+        ];
+        imu
+    }
+
+    fn angular_covariance_of(twist: &TwistWithCovarianceStamped) -> [f64; 3] {
+        [
+            twist.twist.covariance[COV_IDX_XYZRPY_ROLL_ROLL],
+            twist.twist.covariance[COV_IDX_XYZRPY_PITCH_PITCH],
+            twist.twist.covariance[COV_IDX_XYZRPY_YAW_YAW],
+        ]
+    }
+
+    // [own test] The reference (gyro_odometer_core.cpp, 1.8.0) applies transform_covariance()
+    // to every queued sample inside concat_gyro_and_odometer(), so a single anisotropic sample
+    // diag(1, 2, 3) is published as diag(3, 3, 3) even with an identity TF.
+    #[test]
+    fn concat_uses_max_angular_covariance_with_identity_tf() {
+        let mut core = GyroOdometerCore::new(get_config_with_default_params()).unwrap();
+        core.add_vehicle_twist(generate_sample_velocity());
+        core.add_imu(imu_with_angular_covariance(123456789, [1.0, 2.0, 3.0]));
+
+        let result = core
+            .concat_gyro_and_odometer(123456789)
+            .unwrap()
+            .expect("both queues hold one message");
+
+        assert_eq!(angular_covariance_of(&result), [3.0, 3.0, 3.0]);
+    }
+
+    // [own test] The maximum is taken per sample before averaging, and the average is then
+    // divided by the number of samples, as in the reference:
+    // (max(1, 2, 3) + max(4, 1, 1)) / 2 / 2 = (3 + 4) / 4 = 1.75 on all three axes.
+    #[test]
+    fn concat_takes_max_per_sample_before_averaging() {
+        let mut core = GyroOdometerCore::new(get_config_with_default_params()).unwrap();
+        core.add_vehicle_twist(generate_sample_velocity());
+        core.add_imu(imu_with_angular_covariance(123456789, [1.0, 2.0, 3.0]));
+        core.add_imu(imu_with_angular_covariance(123456790, [4.0, 1.0, 1.0]));
+
+        let result = core
+            .concat_gyro_and_odometer(123456790)
+            .unwrap()
+            .expect("both queues hold messages");
+
+        assert_eq!(angular_covariance_of(&result), [1.75, 1.75, 1.75]);
     }
 
     #[test]
