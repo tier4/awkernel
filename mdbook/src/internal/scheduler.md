@@ -75,11 +75,14 @@ There are several functions regarding the scheduler in [awkernel_async_lib/src/s
 pub enum SchedulerType {
     EDF(u64, CpuSet), // relative deadline and CPU affinity set
     LLFT(u64, CpuSet), // relative deadline and CPU affinity set
+    GEDF(u64), // relative deadline
     PrioritizedFIFO(u8),
     PrioritizedRR(u8),
     Panicked,
 }
 ```
+
+Each variant except `Panicked` exists only if the scheduler is enabled (see [Selecting Schedulers](#selecting-schedulers)).
 
 ## SleepingTasks
 
@@ -106,12 +109,40 @@ Some schedulers are implemented under the folder [awkernel_async_lib/src/schedul
 
 ```shell
 $ ls awkernel_async_lib/src/scheduler
-> clustered.rs  llft.rs  edf.rs  panicked.rs  prioritized_fifo.rs  prioritized_rr.rs
+> clustered.rs  edf.rs  gedf.rs  llft.rs  panicked.rs  prioritized_fifo.rs  prioritized_rr.rs
 ```
 
 A scheduler can be implemented by implementing `Scheduler` Trait.
 Each scheduler must be registered in the following three locations.
 `fn get_next_task()`, `fn get_scheduler(sched_type: &SchedulerType)` and `pub enum SchedulerType`.
+
+The schedulers are ordered by `PRIORITY_LIST`. A task of a scheduler with a higher priority always precedes and preempts a task of a scheduler with a lower priority. From the highest, the order is EDF, LLFT, GEDF, PrioritizedFIFO, PrioritizedRR, and Panicked.
+
+### Selecting Schedulers
+
+Each scheduler is compiled only if its cargo feature of `awkernel_async_lib` is enabled. The Panicked scheduler is always compiled.
+
+| feature                  | scheduler       |
+| ------------------------ | --------------- |
+| `sched_edf`              | EDF             |
+| `sched_llft`             | LLFT            |
+| `sched_gedf`             | GEDF            |
+| `sched_prioritized_fifo` | PrioritizedFIFO |
+| `sched_prioritized_rr`   | PrioritizedRR   |
+| `sched_all` (default)    | all of them     |
+
+All schedulers are enabled by default. To select some of them, set `SCHED` to their names without the prefix `sched_`.
+
+```shell
+$ make x86_64 RELEASE=1 SCHED="gedf prioritized_rr"
+```
+
+With cargo, disable the default features of `awkernel_userland` and enable the features of the same names, for example `cargo check_x86 --no-default-features --features sched_gedf`.
+
+- At least one scheduler must be enabled; otherwise, the build fails.
+- A disabled scheduler has no variant in `SchedulerType`, so using it is a compile error. A crate that uses a scheduler must therefore enable its feature in its own `Cargo.toml`. Because cargo unifies features, enabling an application also enables the schedulers it uses, even if `SCHED` does not name them.
+- The main task, the services, and the shell use `SchedulerType::system_default(priority)`, so they run with any selection. It is the first enabled scheduler of PrioritizedFIFO, PrioritizedRR, GEDF, EDF, and LLFT. The last three have no fixed priority, so they get a relative deadline of `(32 - priority) * 100` ms.
+- EDF, LLFT, and GEDF do not work on 32-bit targets, because `PriorityInfo` has only 24 bits for the priority of a task there. A 32-bit build needs PrioritizedFIFO or PrioritizedRR.
 
 ### EDF Scheduler
 
@@ -156,6 +187,14 @@ deadline for both ordering and the real deadline.
 
 A DAG wake without a released job or valid timing, or whose latest-finish key cannot be
 represented, falls back to its real deadline as the ordering key.
+
+### GEDF Scheduler
+
+The Global Earliest Deadline First (GEDF) scheduler is implemented in [gedf.rs](https://github.com/tier4/awkernel/blob/main/awkernel_async_lib/src/scheduler/gedf.rs). `SchedulerType::GEDF(relative_deadline)` orders tasks as `SchedulerType::EDF(relative_deadline, CpuSet::all())` does, and every worker core can run every task. GEDF is independent of the clustered schedulers: it has its own run queue without CPU affinity, and it can be enabled without EDF and LLFT. Its scheduler priority is lower than those of EDF and LLFT.
+
+The run queue is a `BinaryHeap<GEDFTask>` ordered by the absolute deadline, with the wake time as a tie-breaker. The absolute deadline is `uptime + relative_deadline` for standalone tasks, and DAG tasks use `calculate_and_update_dag_deadline()`, as in EDF. The same deadline sets `PriorityInfo`, which becomes `MAX_TASK_PRIORITY - absolute_deadline`.
+
+A woken task is always pushed into the run queue, and `request_preemption()` then requests preemption among all cores, as in PrioritizedFIFO.
 
 ### PrioritizedFIFO Scheduler
 

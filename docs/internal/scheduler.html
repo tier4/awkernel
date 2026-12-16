@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-756ba19d.js";
+            window.path_to_searchindex_js = "../searchindex-dacf2957.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-d50d7687.js"></script>
@@ -254,11 +254,13 @@
 </span>pub enum SchedulerType {
     EDF(u64, CpuSet), // relative deadline and CPU affinity set
     LLFT(u64, CpuSet), // relative deadline and CPU affinity set
+    GEDF(u64), // relative deadline
     PrioritizedFIFO(u8),
     PrioritizedRR(u8),
     Panicked,
 }
 <span class="boring">}</span></code></pre>
+<p>Each variant except <code>Panicked</code> exists only if the scheduler is enabled (see <a href="#selecting-schedulers">Selecting Schedulers</a>).</p>
 <h2 id="sleepingtasks"><a class="header" href="#sleepingtasks">SleepingTasks</a></h2>
 <p><code>SleepingTasks</code> is a struct for managing sleeping tasks and defined in <a href="https://github.com/tier4/awkernel/blob/main/awkernel_async_lib/src/scheduler.rs">awkernel_async_lib/src/scheduler.rs</a> as follows.</p>
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
@@ -284,11 +286,39 @@
 <h2 id="scheduler-implementation"><a class="header" href="#scheduler-implementation">Scheduler Implementation</a></h2>
 <p>Some schedulers are implemented under the folder <a href="https://github.com/tier4/awkernel/tree/main/awkernel_async_lib/src/scheduler">awkernel_async_lib/src/scheduler</a>.</p>
 <pre><code class="language-shell">$ ls awkernel_async_lib/src/scheduler
-&gt; clustered.rs  llft.rs  edf.rs  panicked.rs  prioritized_fifo.rs  prioritized_rr.rs
+&gt; clustered.rs  edf.rs  gedf.rs  llft.rs  panicked.rs  prioritized_fifo.rs  prioritized_rr.rs
 </code></pre>
 <p>A scheduler can be implemented by implementing <code>Scheduler</code> Trait.
 Each scheduler must be registered in the following three locations.
 <code>fn get_next_task()</code>, <code>fn get_scheduler(sched_type: &amp;SchedulerType)</code> and <code>pub enum SchedulerType</code>.</p>
+<p>The schedulers are ordered by <code>PRIORITY_LIST</code>. A task of a scheduler with a higher priority always precedes and preempts a task of a scheduler with a lower priority. From the highest, the order is EDF, LLFT, GEDF, PrioritizedFIFO, PrioritizedRR, and Panicked.</p>
+<h3 id="selecting-schedulers"><a class="header" href="#selecting-schedulers">Selecting Schedulers</a></h3>
+<p>Each scheduler is compiled only if its cargo feature of <code>awkernel_async_lib</code> is enabled. The Panicked scheduler is always compiled.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>feature</th><th>scheduler</th></tr>
+</thead>
+<tbody>
+<tr><td><code>sched_edf</code></td><td>EDF</td></tr>
+<tr><td><code>sched_llft</code></td><td>LLFT</td></tr>
+<tr><td><code>sched_gedf</code></td><td>GEDF</td></tr>
+<tr><td><code>sched_prioritized_fifo</code></td><td>PrioritizedFIFO</td></tr>
+<tr><td><code>sched_prioritized_rr</code></td><td>PrioritizedRR</td></tr>
+<tr><td><code>sched_all</code> (default)</td><td>all of them</td></tr>
+</tbody>
+</table>
+</div>
+<p>All schedulers are enabled by default. To select some of them, set <code>SCHED</code> to their names without the prefix <code>sched_</code>.</p>
+<pre><code class="language-shell">$ make x86_64 RELEASE=1 SCHED="gedf prioritized_rr"
+</code></pre>
+<p>With cargo, disable the default features of <code>awkernel_userland</code> and enable the features of the same names, for example <code>cargo check_x86 --no-default-features --features sched_gedf</code>.</p>
+<ul>
+<li>At least one scheduler must be enabled; otherwise, the build fails.</li>
+<li>A disabled scheduler has no variant in <code>SchedulerType</code>, so using it is a compile error. A crate that uses a scheduler must therefore enable its feature in its own <code>Cargo.toml</code>. Because cargo unifies features, enabling an application also enables the schedulers it uses, even if <code>SCHED</code> does not name them.</li>
+<li>The main task, the services, and the shell use <code>SchedulerType::system_default(priority)</code>, so they run with any selection. It is the first enabled scheduler of PrioritizedFIFO, PrioritizedRR, GEDF, EDF, and LLFT. The last three have no fixed priority, so they get a relative deadline of <code>(32 - priority) * 100</code> ms.</li>
+<li>EDF, LLFT, and GEDF do not work on 32-bit targets, because <code>PriorityInfo</code> has only 24 bits for the priority of a task there. A 32-bit build needs PrioritizedFIFO or PrioritizedRR.</li>
+</ul>
 <h3 id="edf-scheduler"><a class="header" href="#edf-scheduler">EDF Scheduler</a></h3>
 <p>The Earliest Deadline First (EDF) scheduler is implemented in <a href="https://github.com/tier4/awkernel/blob/main/awkernel_async_lib/src/scheduler/edf.rs">edf.rs</a>. This scheduler restricts each task to a set of CPU cores (a cluster), specified as a <code>CpuSet</code> bitmask. A one-bit <code>CpuSet</code> pins a task to a single core (partitioned EDF), and <code>CpuSet::all()</code> lets it run on every worker core (global EDF).</p>
 <p>The scheduler holds a single affinity-aware priority queue, <a href="https://crates.io/crates/affinity_btree_queue"><code>AffinityBTreeQueue</code></a>, backed by an augmented B-tree. Each entry carries <code>(priority, affinity, task)</code>, where the priority is the pair <code>(absolute_deadline, wake_time)</code>; smaller values dequeue first, so tasks are ordered by earliest deadline with wake time as a tie-breaker. Every B-tree node stores the OR of the affinities in its subtree, which lets <code>pop_for_cpu(cpu)</code> find the earliest-deadline task runnable on <code>cpu</code> in logarithmic time while skipping subtrees with no eligible entry.</p>
@@ -317,6 +347,10 @@ node is processing. Standalone tasks use wake time plus their configured relativ
 deadline for both ordering and the real deadline.</p>
 <p>A DAG wake without a released job or valid timing, or whose latest-finish key cannot be
 represented, falls back to its real deadline as the ordering key.</p>
+<h3 id="gedf-scheduler"><a class="header" href="#gedf-scheduler">GEDF Scheduler</a></h3>
+<p>The Global Earliest Deadline First (GEDF) scheduler is implemented in <a href="https://github.com/tier4/awkernel/blob/main/awkernel_async_lib/src/scheduler/gedf.rs">gedf.rs</a>. <code>SchedulerType::GEDF(relative_deadline)</code> orders tasks as <code>SchedulerType::EDF(relative_deadline, CpuSet::all())</code> does, and every worker core can run every task. GEDF is independent of the clustered schedulers: it has its own run queue without CPU affinity, and it can be enabled without EDF and LLFT. Its scheduler priority is lower than those of EDF and LLFT.</p>
+<p>The run queue is a <code>BinaryHeap&lt;GEDFTask&gt;</code> ordered by the absolute deadline, with the wake time as a tie-breaker. The absolute deadline is <code>uptime + relative_deadline</code> for standalone tasks, and DAG tasks use <code>calculate_and_update_dag_deadline()</code>, as in EDF. The same deadline sets <code>PriorityInfo</code>, which becomes <code>MAX_TASK_PRIORITY - absolute_deadline</code>.</p>
+<p>A woken task is always pushed into the run queue, and <code>request_preemption()</code> then requests preemption among all cores, as in PrioritizedFIFO.</p>
 <h3 id="prioritizedfifo-scheduler"><a class="header" href="#prioritizedfifo-scheduler">PrioritizedFIFO Scheduler</a></h3>
 <p>The PrioritizedFIFO scheduler is implemented in <a href="https://github.com/tier4/awkernel/blob/main/awkernel_async_lib/src/scheduler/prioritized_fifo.rs">prioritized_fifo.rs</a>. This scheduler provides fixed-priority scheduling where tasks are executed in First-In-First-Out order within each priority level.</p>
 <p>The scheduler uses a <code>PriorityQueue&lt;PrioritizedFIFOTask&gt;</code> as its run queue. When a task is enqueued through <code>wake_task()</code>, the priority is extracted from <code>SchedulerType::PrioritizedFIFO(priority)</code> and used to insert the task into the priority queue. The get_next() method retrieves the task at the head of the highest-priority non-empty queue.</p>
