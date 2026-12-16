@@ -121,32 +121,42 @@ impl SchedulerType {
     ///   (highest). The deadline-based schedulers have no fixed priority, so
     ///   they use a relative deadline of `(32 - priority) * 100` ms.
     ///
-    /// # Panics
+    /// The priority is compared only within the same scheduler. Between
+    /// schedulers, the order of `PRIORITY_LIST` decides:
     ///
-    /// Panics if a variable is invalid, or the scheduler is not enabled. The
-    /// kernel calls this in a constant, so that the build fails instead.
+    /// - With `gedf`, `edf`, or `llft`, the main task and the services precede
+    ///   every PrioritizedFIFO and PrioritizedRR task, whatever
+    ///   `AWKERNEL_SERVICE_PRIORITY` is. Among the tasks of the same scheduler,
+    ///   the deadline decides, so a job of an application with an earlier
+    ///   deadline precedes the main task even if `AWKERNEL_MAIN_PRIORITY` is 31.
+    /// - With `prioritized_rr`, every PrioritizedFIFO task precedes the main
+    ///   task and the services, whatever their priorities are.
+    ///
+    /// The variables are evaluated when this crate is built. The build fails if
+    /// one of them is invalid, or the scheduler is not enabled. Therefore,
+    /// `AWKERNEL_SYSTEM_SCHED` is required if PrioritizedFIFO is disabled.
     pub const fn system_main() -> Self {
-        system_scheduler(
-            option_env!("AWKERNEL_SYSTEM_SCHED"),
-            option_env!("AWKERNEL_MAIN_PRIORITY"),
-            DEFAULT_MAIN_PRIORITY,
-        )
+        const {
+            system_scheduler(
+                option_env!("AWKERNEL_SYSTEM_SCHED"),
+                option_env!("AWKERNEL_MAIN_PRIORITY"),
+                DEFAULT_MAIN_PRIORITY,
+            )
+        }
     }
 
     /// Return the scheduler of the services, including the shell.
     ///
     /// This is the same as [`SchedulerType::system_main`], but the priority is
     /// 16 by default, and `AWKERNEL_SERVICE_PRIORITY` sets it.
-    ///
-    /// # Panics
-    ///
-    /// See [`SchedulerType::system_main`].
     pub const fn system_service() -> Self {
-        system_scheduler(
-            option_env!("AWKERNEL_SYSTEM_SCHED"),
-            option_env!("AWKERNEL_SERVICE_PRIORITY"),
-            DEFAULT_SERVICE_PRIORITY,
-        )
+        const {
+            system_scheduler(
+                option_env!("AWKERNEL_SYSTEM_SCHED"),
+                option_env!("AWKERNEL_SERVICE_PRIORITY"),
+                DEFAULT_SERVICE_PRIORITY,
+            )
+        }
     }
 
     /// Return the priority of a fixed-priority scheduler, i.e. PrioritizedFIFO
@@ -215,7 +225,8 @@ const DEFAULT_SERVICE_PRIORITY: u8 = 16;
 ///
 /// # Panics
 ///
-/// See [`SchedulerType::system_main`].
+/// Panics if a value is invalid, or the scheduler is not enabled. This is
+/// called in a constant, so that the build fails instead.
 const fn system_scheduler(
     name: Option<&str>,
     priority: Option<&str>,
@@ -594,10 +605,13 @@ pub(crate) trait Scheduler {
     /// A scheduler whose tasks must never be taken that way returns
     /// [`ConditionalNext::Empty`].
     ///
-    /// Only the preemption and the tick of the PrioritizedRR scheduler use
-    /// this.
+    /// Only the preemption, the tick of the PrioritizedRR scheduler, and
+    /// `get_next()` of the GEDF scheduler use this.
     #[cfg_attr(
-        all(feature = "no_preempt", not(feature = "sched_prioritized_rr")),
+        all(
+            feature = "no_preempt",
+            not(any(feature = "sched_gedf", feature = "sched_prioritized_rr"))
+        ),
         allow(dead_code)
     )]
     fn get_next_if(&self, pred: &dyn Fn(PriorityValue) -> bool) -> ConditionalNext;

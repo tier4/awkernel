@@ -41,13 +41,6 @@ extern "Rust" {
 // Fails to compile if the extern declaration drifts from `UserMain`.
 const _: UserMain = || unsafe { __awkernel_user_main() };
 
-/// The scheduler of the main task. This is a constant, so that invalid settings
-/// fail the build.
-const MAIN_SCHEDULER: SchedulerType = SchedulerType::system_main();
-
-// The services call this at run time. Check their settings here too.
-const _: SchedulerType = SchedulerType::system_service();
-
 static PRIMARY_READY: AtomicBool = AtomicBool::new(false);
 static NUM_READY_WORKER: AtomicU16 = AtomicU16::new(0);
 #[cfg(feature = "period-index-propagation")]
@@ -85,7 +78,7 @@ fn main<Info: Debug>(kernel_info: KernelInfo<Info>) {
         task::spawn(
             "main".into(),
             unsafe { __awkernel_user_main() },
-            MAIN_SCHEDULER,
+            SchedulerType::system_main(),
         );
 
         PRIMARY_READY.store(true, Ordering::SeqCst);

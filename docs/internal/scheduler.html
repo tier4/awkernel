@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-5ed8f6e5.js";
+            window.path_to_searchindex_js = "../searchindex-db5c1064.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-d50d7687.js"></script>
@@ -334,10 +334,16 @@ Each scheduler must be registered in the following three locations.
 <pre><code class="language-shell">$ make x86_64 RELEASE=1 SCHED="gedf prioritized_rr" SYSTEM_SCHED=gedf SERVICE_PRIORITY=0
 </code></pre>
 <ul>
-<li>With the default, a PrioritizedFIFO task of an application precedes the services if its priority is 17 or higher, and it waits for them if its priority is 15 or lower. A service yields while it has work to do, but a task of a lower priority does not run on that core until the work is done.</li>
+<li>With the default <code>SYSTEM_SCHED</code>, a PrioritizedFIFO task of an application precedes the services if its priority is 17 or higher, and it waits for them if its priority is 15 or lower. A service yields while it has work to do, but a task of a lower priority does not run on that core until the work is done.</li>
 <li>EDF, LLFT, and GEDF have no fixed priority, so they get a relative deadline of <code>(32 - priority) * 100</code> ms.</li>
+<li>The priorities are compared only within the same scheduler. Between schedulers, the order described in <a href="#scheduler-implementation">Scheduler Implementation</a> decides.
+<ul>
+<li>If <code>SYSTEM_SCHED</code> is <code>edf</code>, <code>llft</code>, or <code>gedf</code>, the main task and the services precede every PrioritizedFIFO and PrioritizedRR task, even <code>PrioritizedFIFO(31)</code>. <code>SERVICE_PRIORITY</code> cannot put the services below them. Among the tasks of the same scheduler, the deadline decides, so a job of an application with an earlier deadline precedes the main task even if <code>MAIN_PRIORITY</code> is 31.</li>
+<li>If <code>SYSTEM_SCHED</code> is <code>prioritized_rr</code>, every PrioritizedFIFO task, even <code>PrioritizedFIFO(0)</code>, precedes the main task and the services, whatever <code>MAIN_PRIORITY</code> and <code>SERVICE_PRIORITY</code> are.</li>
+</ul>
+</li>
 <li><code>make</code> also enables the scheduler that <code>SYSTEM_SCHED</code> names. With cargo, enable its feature as well.</li>
-<li>The build of the kernel fails if a value is invalid or the scheduler is not enabled. In particular, <code>SYSTEM_SCHED</code> is required if PrioritizedFIFO is disabled.</li>
+<li>The build of <code>awkernel_async_lib</code> fails if a value is invalid or the scheduler is not enabled. In particular, <code>SYSTEM_SCHED</code> is required if PrioritizedFIFO is disabled.</li>
 <li>EDF, LLFT, and GEDF do not work on 32-bit targets, because <code>PriorityInfo</code> has only 24 bits for the priority of a task there. <code>SYSTEM_SCHED</code> must be <code>prioritized_fifo</code> or <code>prioritized_rr</code>.</li>
 </ul>
 <h3 id="edf-scheduler"><a class="header" href="#edf-scheduler">EDF Scheduler</a></h3>
@@ -370,7 +376,7 @@ deadline for both ordering and the real deadline.</p>
 represented, falls back to its real deadline as the ordering key.</p>
 <h3 id="gedf-scheduler"><a class="header" href="#gedf-scheduler">GEDF Scheduler</a></h3>
 <p>The Global Earliest Deadline First (GEDF) scheduler is implemented in <a href="https://github.com/tier4/awkernel/blob/main/awkernel_async_lib/src/scheduler/gedf.rs">gedf.rs</a>. <code>SchedulerType::GEDF(relative_deadline)</code> orders tasks as <code>SchedulerType::EDF(relative_deadline, CpuSet::all())</code> does, and every worker core can run every task. GEDF is independent of the clustered schedulers: it has its own run queue without CPU affinity, and it can be enabled without EDF and LLFT. Its scheduler priority is lower than those of EDF and LLFT.</p>
-<p>The run queue is a <code>BinaryHeap&lt;GEDFTask&gt;</code> ordered by the absolute deadline, with the wake time as a tie-breaker. The absolute deadline is <code>uptime + relative_deadline</code> for standalone tasks, and DAG tasks use <code>calculate_and_update_dag_deadline()</code>, as in EDF. A standalone task that has been preempted keeps its absolute deadline when it returns to the run queue, because it resumes the same job. The same deadline sets <code>PriorityInfo</code>, which becomes <code>MAX_TASK_PRIORITY - absolute_deadline</code>.</p>
+<p>The run queue is a <code>BinaryHeap&lt;GEDFTask&gt;</code> ordered by the absolute deadline, with the wake time as a tie-breaker. If the wake times are equal too, a sequence number keeps the order in which the tasks were pushed. The absolute deadline is <code>uptime + relative_deadline</code> for standalone tasks, and DAG tasks use <code>calculate_and_update_dag_deadline()</code>, as in EDF. A standalone task that has been preempted keeps its absolute deadline when it returns to the run queue, because it resumes the same job. The same deadline sets <code>PriorityInfo</code>, which becomes <code>MAX_TASK_PRIORITY - absolute_deadline</code>. An absolute deadline later than <code>MAX_TASK_PRIORITY</code> is clamped to it.</p>
 <p>A woken task is always pushed into the run queue, and <code>request_preemption()</code> then requests preemption among all cores, as in PrioritizedFIFO.</p>
 <h3 id="prioritizedfifo-scheduler"><a class="header" href="#prioritizedfifo-scheduler">PrioritizedFIFO Scheduler</a></h3>
 <p>The PrioritizedFIFO scheduler is implemented in <a href="https://github.com/tier4/awkernel/blob/main/awkernel_async_lib/src/scheduler/prioritized_fifo.rs">prioritized_fifo.rs</a>. This scheduler provides fixed-priority scheduling where tasks are executed in First-In-First-Out order within each priority level.</p>

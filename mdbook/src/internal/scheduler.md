@@ -155,10 +155,13 @@ The main task, which runs the userland, uses `SchedulerType::system_main()`, and
 $ make x86_64 RELEASE=1 SCHED="gedf prioritized_rr" SYSTEM_SCHED=gedf SERVICE_PRIORITY=0
 ```
 
-- With the default, a PrioritizedFIFO task of an application precedes the services if its priority is 17 or higher, and it waits for them if its priority is 15 or lower. A service yields while it has work to do, but a task of a lower priority does not run on that core until the work is done.
+- With the default `SYSTEM_SCHED`, a PrioritizedFIFO task of an application precedes the services if its priority is 17 or higher, and it waits for them if its priority is 15 or lower. A service yields while it has work to do, but a task of a lower priority does not run on that core until the work is done.
 - EDF, LLFT, and GEDF have no fixed priority, so they get a relative deadline of `(32 - priority) * 100` ms.
+- The priorities are compared only within the same scheduler. Between schedulers, the order described in [Scheduler Implementation](#scheduler-implementation) decides.
+  - If `SYSTEM_SCHED` is `edf`, `llft`, or `gedf`, the main task and the services precede every PrioritizedFIFO and PrioritizedRR task, even `PrioritizedFIFO(31)`. `SERVICE_PRIORITY` cannot put the services below them. Among the tasks of the same scheduler, the deadline decides, so a job of an application with an earlier deadline precedes the main task even if `MAIN_PRIORITY` is 31.
+  - If `SYSTEM_SCHED` is `prioritized_rr`, every PrioritizedFIFO task, even `PrioritizedFIFO(0)`, precedes the main task and the services, whatever `MAIN_PRIORITY` and `SERVICE_PRIORITY` are.
 - `make` also enables the scheduler that `SYSTEM_SCHED` names. With cargo, enable its feature as well.
-- The build of the kernel fails if a value is invalid or the scheduler is not enabled. In particular, `SYSTEM_SCHED` is required if PrioritizedFIFO is disabled.
+- The build of `awkernel_async_lib` fails if a value is invalid or the scheduler is not enabled. In particular, `SYSTEM_SCHED` is required if PrioritizedFIFO is disabled.
 - EDF, LLFT, and GEDF do not work on 32-bit targets, because `PriorityInfo` has only 24 bits for the priority of a task there. `SYSTEM_SCHED` must be `prioritized_fifo` or `prioritized_rr`.
 
 ### EDF Scheduler
@@ -209,7 +212,7 @@ represented, falls back to its real deadline as the ordering key.
 
 The Global Earliest Deadline First (GEDF) scheduler is implemented in [gedf.rs](https://github.com/tier4/awkernel/blob/main/awkernel_async_lib/src/scheduler/gedf.rs). `SchedulerType::GEDF(relative_deadline)` orders tasks as `SchedulerType::EDF(relative_deadline, CpuSet::all())` does, and every worker core can run every task. GEDF is independent of the clustered schedulers: it has its own run queue without CPU affinity, and it can be enabled without EDF and LLFT. Its scheduler priority is lower than those of EDF and LLFT.
 
-The run queue is a `BinaryHeap<GEDFTask>` ordered by the absolute deadline, with the wake time as a tie-breaker. The absolute deadline is `uptime + relative_deadline` for standalone tasks, and DAG tasks use `calculate_and_update_dag_deadline()`, as in EDF. A standalone task that has been preempted keeps its absolute deadline when it returns to the run queue, because it resumes the same job. The same deadline sets `PriorityInfo`, which becomes `MAX_TASK_PRIORITY - absolute_deadline`.
+The run queue is a `BinaryHeap<GEDFTask>` ordered by the absolute deadline, with the wake time as a tie-breaker. If the wake times are equal too, a sequence number keeps the order in which the tasks were pushed. The absolute deadline is `uptime + relative_deadline` for standalone tasks, and DAG tasks use `calculate_and_update_dag_deadline()`, as in EDF. A standalone task that has been preempted keeps its absolute deadline when it returns to the run queue, because it resumes the same job. The same deadline sets `PriorityInfo`, which becomes `MAX_TASK_PRIORITY - absolute_deadline`. An absolute deadline later than `MAX_TASK_PRIORITY` is clamped to it.
 
 A woken task is always pushed into the run queue, and `request_preemption()` then requests preemption among all cores, as in PrioritizedFIFO.
 

@@ -7,7 +7,7 @@ use super::{take_head_if, ConditionalNext, HeadQueue, Scheduler, SchedulerType, 
 use crate::{
     dag::calculate_and_update_dag_deadline,
     scheduler::{get_priority, request_preemption, GLOBAL_WAKE_GET_MUTEX},
-    task::{set_current_task, PriorityValue, State, MAX_TASK_PRIORITY, NUM_TASK_IN_QUEUE},
+    task::{PriorityValue, State, MAX_TASK_PRIORITY, NUM_TASK_IN_QUEUE},
 };
 use alloc::{collections::BinaryHeap, sync::Arc};
 use awkernel_lib::{
@@ -17,7 +17,7 @@ use awkernel_lib::{
 use core::{cmp::Reverse, sync::atomic::Ordering};
 
 pub struct GEDFScheduler {
-    data: Mutex<Option<GEDFData>>, // Run queue.
+    data: Mutex<GEDFData>, // Run queue.
     priority: u8,
 }
 
@@ -26,23 +26,12 @@ struct GEDFTask {
     key: GEDFKey,
 }
 
-/// The order of the run queue. `BinaryHeap` pops the greatest entry first, so
-/// the fields are reversed: the earliest absolute deadline is the head, and
-/// the earliest wake time breaks a tie.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct GEDFKey {
-    absolute_deadline: Reverse<u64>,
-    wake_time: Reverse<u64>,
-}
-
-impl GEDFKey {
-    fn new(absolute_deadline: u64, wake_time: u64) -> Self {
-        Self {
-            absolute_deadline: Reverse(absolute_deadline),
-            wake_time: Reverse(wake_time),
-        }
-    }
-}
+/// The order of the run queue: `(absolute_deadline, wake_time, sequence)`.
+/// `BinaryHeap` pops the greatest entry first, so the key is reversed: the
+/// earliest absolute deadline is the head, and the earliest wake time breaks a
+/// tie. `BinaryHeap` does not keep the insertion order of equal keys, so the
+/// sequence number makes the entries with the same times FIFO.
+type GEDFKey = Reverse<(u64, u64, u64)>;
 
 impl PartialOrd for GEDFTask {
     fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
@@ -66,13 +55,23 @@ impl Eq for GEDFTask {}
 
 struct GEDFData {
     queue: BinaryHeap<GEDFTask>,
+
+    /// The sequence number of the next entry.
+    next_sequence: u64,
 }
 
 impl GEDFData {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             queue: BinaryHeap::new(),
+            next_sequence: 0,
         }
+    }
+
+    fn push(&mut self, task: Arc<Task>, absolute_deadline: u64, wake_time: u64) {
+        let key = Reverse((absolute_deadline, wake_time, self.next_sequence));
+        self.next_sequence += 1;
+        self.queue.push(GEDFTask { task, key });
     }
 }
 
@@ -88,7 +87,7 @@ impl HeadQueue for BinaryHeap<GEDFTask> {
 
 impl Scheduler for GEDFScheduler {
     fn wake_task(&self, task: Arc<Task>) {
-        let key = {
+        let (absolute_deadline, wake_time) = {
             let mut node_inner = MCSNode::new();
             let mut info = task.info.lock(&mut node_inner);
             let SchedulerType::GEDF(relative_deadline) = info.scheduler_type else {
@@ -108,11 +107,14 @@ impl Scheduler for GEDFScheduler {
                 ),
             };
 
+            // `PriorityInfo` cannot hold a later deadline.
+            let absolute_deadline = absolute_deadline.min(MAX_TASK_PRIORITY);
+
             task.priority
                 .update_priority_info(self.priority, MAX_TASK_PRIORITY - absolute_deadline);
             info.update_absolute_deadline(absolute_deadline);
 
-            GEDFKey::new(absolute_deadline, wake_time)
+            (absolute_deadline, wake_time)
         };
 
         let mut node = MCSNode::new();
@@ -122,11 +124,7 @@ impl Scheduler for GEDFScheduler {
         {
             let mut node_inner = MCSNode::new();
             let mut data = self.data.lock(&mut node_inner);
-            let internal_data = data.get_or_insert_with(GEDFData::new);
-            internal_data.queue.push(GEDFTask {
-                task: task.clone(),
-                key,
-            });
+            data.push(task.clone(), absolute_deadline, wake_time);
             NUM_TASK_IN_QUEUE.fetch_add(1, Ordering::Relaxed);
         }
 
@@ -145,45 +143,16 @@ impl Scheduler for GEDFScheduler {
     }
 
     fn get_next(&self) -> Option<Arc<Task>> {
-        let mut node = MCSNode::new();
-        let mut data = self.data.lock(&mut node);
-
-        #[allow(clippy::question_mark)]
-        let data = match data.as_mut() {
-            Some(data) => data,
-            None => return None,
-        };
-
-        loop {
-            // Pop a task from the run queue.
-            let task = data.queue.pop()?.task;
-            NUM_TASK_IN_QUEUE.fetch_sub(1, Ordering::Relaxed);
-
-            // Make the state of the task Running.
-            {
-                let mut node = MCSNode::new();
-                let mut task_info = task.info.lock(&mut node);
-
-                if matches!(task_info.state, State::Terminated | State::Panicked) {
-                    continue;
-                }
-
-                task_info.state = State::Running;
-                set_current_task(awkernel_lib::cpu::cpu_id(), task.id);
-            }
-
-            return Some(task);
+        match self.get_next_if(&|_| true) {
+            ConditionalNext::Taken(task) => Some(task),
+            ConditionalNext::Empty | ConditionalNext::Rejected => None,
         }
     }
 
     fn get_next_if(&self, pred: &dyn Fn(PriorityValue) -> bool) -> ConditionalNext {
         let mut node = MCSNode::new();
         let mut data = self.data.lock(&mut node);
-
-        match (*data).as_mut() {
-            Some(data) => take_head_if(&mut data.queue, pred),
-            None => ConditionalNext::Empty,
-        }
+        take_head_if(&mut data.queue, pred)
     }
 
     fn scheduler_name(&self) -> SchedulerType {
@@ -199,7 +168,8 @@ impl Scheduler for GEDFScheduler {
 ///
 /// A preempted task is woken to resume its job, not to release a new one, so
 /// it keeps `current`, the deadline of the job. Otherwise, each preemption
-/// would postpone the deadline.
+/// would postpone the deadline. The same applies to a task that was dequeued
+/// but could not run, because `do_preemption` failed to create a thread.
 fn standalone_deadline(
     state: State,
     current: Option<u64>,
@@ -208,12 +178,12 @@ fn standalone_deadline(
 ) -> u64 {
     match (state, current) {
         (State::Preempted, Some(deadline)) => deadline,
-        _ => wake_time + relative_deadline,
+        _ => wake_time.saturating_add(relative_deadline),
     }
 }
 
 pub static SCHEDULER: GEDFScheduler = GEDFScheduler {
-    data: Mutex::new(None),
+    data: Mutex::new(GEDFData::new()),
     priority: get_priority(&SchedulerType::GEDF(0)),
 };
 
@@ -234,19 +204,43 @@ mod tests {
         );
     }
 
+    /// This is the only test that uses the run queue of `SCHEDULER`.
     #[test]
-    fn earliest_deadline_then_earliest_wake_is_the_head() {
-        let mut heap = BinaryHeap::from([
-            GEDFKey::new(30, 1),
-            GEDFKey::new(10, 5),
-            GEDFKey::new(20, 2),
-            GEDFKey::new(10, 4),
-        ]);
+    fn huge_deadlines_are_clamped() {
+        let spawn = |relative_deadline| {
+            crate::task::spawn(
+                "huge deadline".into(),
+                async { Ok(()) },
+                SchedulerType::GEDF(relative_deadline),
+            )
+        };
+        let ids = [spawn(u64::MAX), spawn(1 << 56), spawn(1_000)];
 
-        assert_eq!(heap.pop(), Some(GEDFKey::new(10, 4)));
-        assert_eq!(heap.pop(), Some(GEDFKey::new(10, 5)));
-        assert_eq!(heap.pop(), Some(GEDFKey::new(20, 2)));
-        assert_eq!(heap.pop(), Some(GEDFKey::new(30, 1)));
-        assert_eq!(heap.pop(), None);
+        for id in [ids[2], ids[0], ids[1]] {
+            let task = SCHEDULER.get_next().unwrap();
+            assert_eq!(task.id, id);
+
+            let mut node = MCSNode::new();
+            let deadline = task.info.lock(&mut node).get_absolute_deadline().unwrap();
+            assert_eq!(deadline == MAX_TASK_PRIORITY, id != ids[2]);
+        }
+        assert!(SCHEDULER.get_next().is_none());
+    }
+
+    #[test]
+    fn equal_deadlines_are_fifo() {
+        let mut heap: BinaryHeap<GEDFKey> = [
+            (30, 1, 0),
+            (10, 5, 1),
+            (10, 5, 2),
+            (20, 2, 3),
+            (10, 5, 4),
+            (10, 4, 5),
+        ]
+        .map(Reverse)
+        .into();
+
+        let order = core::iter::from_fn(|| heap.pop().map(|Reverse((_, _, sequence))| sequence));
+        assert!(order.eq([5, 1, 2, 4, 3, 0]));
     }
 }
