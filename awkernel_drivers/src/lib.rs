@@ -35,3 +35,5 @@ pub mod mii;
 
 #[cfg(feature = "x86")]
 pub mod rtc;
+
+pub mod freq_pool;
