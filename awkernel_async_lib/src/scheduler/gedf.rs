@@ -100,7 +100,12 @@ impl Scheduler for GEDFScheduler {
                 Some(dag_info) => {
                     calculate_and_update_dag_deadline(dag_info, wake_time, info.state)
                 }
-                None => wake_time + relative_deadline,
+                None => standalone_deadline(
+                    info.state,
+                    info.get_absolute_deadline(),
+                    wake_time,
+                    relative_deadline,
+                ),
             };
 
             task.priority
@@ -190,6 +195,23 @@ impl Scheduler for GEDFScheduler {
     }
 }
 
+/// Return the absolute deadline of a task that belongs to no DAG.
+///
+/// A preempted task is woken to resume its job, not to release a new one, so
+/// it keeps `current`, the deadline of the job. Otherwise, each preemption
+/// would postpone the deadline.
+fn standalone_deadline(
+    state: State,
+    current: Option<u64>,
+    wake_time: u64,
+    relative_deadline: u64,
+) -> u64 {
+    match (state, current) {
+        (State::Preempted, Some(deadline)) => deadline,
+        _ => wake_time + relative_deadline,
+    }
+}
+
 pub static SCHEDULER: GEDFScheduler = GEDFScheduler {
     data: Mutex::new(None),
     priority: get_priority(&SchedulerType::GEDF(0)),
@@ -198,6 +220,19 @@ pub static SCHEDULER: GEDFScheduler = GEDFScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preempted_task_keeps_its_deadline() {
+        assert_eq!(standalone_deadline(State::Runnable, None, 10, 100), 110);
+        assert_eq!(
+            standalone_deadline(State::Preempted, Some(110), 60, 100),
+            110
+        );
+        assert_eq!(
+            standalone_deadline(State::Runnable, Some(110), 200, 100),
+            300
+        );
+    }
 
     #[test]
     fn earliest_deadline_then_earliest_wake_is_the_head() {

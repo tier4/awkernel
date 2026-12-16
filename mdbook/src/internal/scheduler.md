@@ -192,7 +192,7 @@ represented, falls back to its real deadline as the ordering key.
 
 The Global Earliest Deadline First (GEDF) scheduler is implemented in [gedf.rs](https://github.com/tier4/awkernel/blob/main/awkernel_async_lib/src/scheduler/gedf.rs). `SchedulerType::GEDF(relative_deadline)` orders tasks as `SchedulerType::EDF(relative_deadline, CpuSet::all())` does, and every worker core can run every task. GEDF is independent of the clustered schedulers: it has its own run queue without CPU affinity, and it can be enabled without EDF and LLFT. Its scheduler priority is lower than those of EDF and LLFT.
 
-The run queue is a `BinaryHeap<GEDFTask>` ordered by the absolute deadline, with the wake time as a tie-breaker. The absolute deadline is `uptime + relative_deadline` for standalone tasks, and DAG tasks use `calculate_and_update_dag_deadline()`, as in EDF. The same deadline sets `PriorityInfo`, which becomes `MAX_TASK_PRIORITY - absolute_deadline`.
+The run queue is a `BinaryHeap<GEDFTask>` ordered by the absolute deadline, with the wake time as a tie-breaker. The absolute deadline is `uptime + relative_deadline` for standalone tasks, and DAG tasks use `calculate_and_update_dag_deadline()`, as in EDF. A standalone task that has been preempted keeps its absolute deadline when it returns to the run queue, because it resumes the same job. The same deadline sets `PriorityInfo`, which becomes `MAX_TASK_PRIORITY - absolute_deadline`.
 
 A woken task is always pushed into the run queue, and `request_preemption()` then requests preemption among all cores, as in PrioritizedFIFO.
 

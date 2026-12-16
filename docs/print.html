@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-dacf2957.js";
+            window.path_to_searchindex_js = "searchindex-16775464.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-d50d7687.js"></script>
@@ -2348,7 +2348,7 @@ deadline for both ordering and the real deadline.</p>
 represented, falls back to its real deadline as the ordering key.</p>
 <h3 id="gedf-scheduler"><a class="header" href="#gedf-scheduler">GEDF Scheduler</a></h3>
 <p>The Global Earliest Deadline First (GEDF) scheduler is implemented in <a href="https://github.com/tier4/awkernel/blob/main/awkernel_async_lib/src/scheduler/gedf.rs">gedf.rs</a>. <code>SchedulerType::GEDF(relative_deadline)</code> orders tasks as <code>SchedulerType::EDF(relative_deadline, CpuSet::all())</code> does, and every worker core can run every task. GEDF is independent of the clustered schedulers: it has its own run queue without CPU affinity, and it can be enabled without EDF and LLFT. Its scheduler priority is lower than those of EDF and LLFT.</p>
-<p>The run queue is a <code>BinaryHeap&lt;GEDFTask&gt;</code> ordered by the absolute deadline, with the wake time as a tie-breaker. The absolute deadline is <code>uptime + relative_deadline</code> for standalone tasks, and DAG tasks use <code>calculate_and_update_dag_deadline()</code>, as in EDF. The same deadline sets <code>PriorityInfo</code>, which becomes <code>MAX_TASK_PRIORITY - absolute_deadline</code>.</p>
+<p>The run queue is a <code>BinaryHeap&lt;GEDFTask&gt;</code> ordered by the absolute deadline, with the wake time as a tie-breaker. The absolute deadline is <code>uptime + relative_deadline</code> for standalone tasks, and DAG tasks use <code>calculate_and_update_dag_deadline()</code>, as in EDF. A standalone task that has been preempted keeps its absolute deadline when it returns to the run queue, because it resumes the same job. The same deadline sets <code>PriorityInfo</code>, which becomes <code>MAX_TASK_PRIORITY - absolute_deadline</code>.</p>
 <p>A woken task is always pushed into the run queue, and <code>request_preemption()</code> then requests preemption among all cores, as in PrioritizedFIFO.</p>
 <h3 id="prioritizedfifo-scheduler"><a class="header" href="#prioritizedfifo-scheduler">PrioritizedFIFO Scheduler</a></h3>
 <p>The PrioritizedFIFO scheduler is implemented in <a href="https://github.com/tier4/awkernel/blob/main/awkernel_async_lib/src/scheduler/prioritized_fifo.rs">prioritized_fifo.rs</a>. This scheduler provides fixed-priority scheduling where tasks are executed in First-In-First-Out order within each priority level.</p>

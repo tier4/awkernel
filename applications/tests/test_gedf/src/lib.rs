@@ -8,7 +8,7 @@ use awkernel_lib::{
     delay::wait_microsec,
 };
 use core::{
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -23,6 +23,8 @@ pub async fn run() {
     test_preemption().await;
     sleep(Duration::from_secs(5)).await;
     test_deadline_order().await;
+    sleep(Duration::from_secs(5)).await;
+    test_preempted_deadline().await;
 }
 
 /// Number of `test_preemption` filler tasks that finished their job.
@@ -71,6 +73,18 @@ async fn test_preemption() {
     }
 }
 
+/// Keep every worker but one busy for 3 seconds.
+async fn spawn_blockers() {
+    for i in 2..num_cpu() {
+        spawn(
+            alloc::format!("gedf_blocker{i}").into(),
+            async move { wait_microsec(3_000_000) },
+            SchedulerType::GEDF(1_000),
+        )
+        .await;
+    }
+}
+
 /// Number of `test_deadline_order` tasks that have started.
 static STARTED: AtomicUsize = AtomicUsize::new(0);
 
@@ -86,14 +100,7 @@ const NUM_ORDERED: usize = 4;
 async fn test_deadline_order() {
     log::info!("=== test_gedf deadline order start ===");
 
-    for i in 2..num_cpu() {
-        spawn(
-            alloc::format!("gedf_blocker{i}").into(),
-            async move { wait_microsec(3_000_000) },
-            SchedulerType::GEDF(1_000),
-        )
-        .await;
-    }
+    spawn_blockers().await;
 
     spawn(
         "gedf_spawner".into(),
@@ -119,6 +126,55 @@ async fn test_deadline_order() {
             }
         },
         SchedulerType::GEDF(2_000),
+    )
+    .await;
+}
+
+/// True if the preempted task of `test_preempted_deadline` has finished.
+static PREEMPTED_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Test 2: Verify that a preemption does not postpone the deadline.
+///
+/// On the worker without a blocker, `preemptor` preempts `preempted` 200 ms
+/// after the release and then releases `later`. The deadlines are 2.0 s for
+/// `preempted` and about 2.1 s for `later`, so `preempted` must finish first.
+/// If the preemption renewed the deadline of `preempted`, it would be 2.2 s.
+async fn test_preempted_deadline() {
+    log::info!("=== test_gedf preempted deadline start ===");
+
+    spawn_blockers().await;
+    sleep(Duration::from_millis(200)).await;
+
+    spawn(
+        "gedf_preemptor".into(),
+        async move {
+            sleep(Duration::from_millis(200)).await;
+            wait_microsec(100_000);
+            spawn(
+                "gedf_later".into(),
+                async move {
+                    if PREEMPTED_DONE.load(Ordering::Relaxed) {
+                        log::info!("gedf_preempted_deadline: earlier deadline first [OK]");
+                    } else {
+                        log::error!("gedf_preempted_deadline: later deadline first [FAIL]");
+                    }
+                },
+                SchedulerType::GEDF(1_800_000),
+            )
+            .await;
+            wait_microsec(100_000);
+        },
+        SchedulerType::GEDF(10_000),
+    )
+    .await;
+
+    spawn(
+        "gedf_preempted".into(),
+        async move {
+            wait_microsec(600_000);
+            PREEMPTED_DONE.store(true, Ordering::Relaxed);
+        },
+        SchedulerType::GEDF(2_000_000),
     )
     .await;
 }
