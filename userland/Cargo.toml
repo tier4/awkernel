@@ -98,6 +98,10 @@ optional = true
 path = "../applications/tests/test_edf"
 optional = true
 
+[dependencies.test_gedf]
+path = "../applications/tests/test_gedf"
+optional = true
+
 [dependencies.test_llft]
 path = "../applications/tests/test_llft"
 optional = true
@@ -148,5 +152,6 @@ test_voluntary_preemption = ["dep:test_voluntary_preemption"]
 test_wake_irq_disabled = ["dep:test_wake_irq_disabled"]
 test_clustered_claim = ["dep:test_clustered_claim"]
 test_edf = ["dep:test_edf"]
+test_gedf = ["dep:test_gedf"]
 test_llft = ["dep:test_llft"]
 test_dvfs_task = ["dep:test_dvfs_task", "dvfs"]

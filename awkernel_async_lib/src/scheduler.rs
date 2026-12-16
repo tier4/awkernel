@@ -15,7 +15,6 @@ use crate::{
 use alloc::sync::Arc;
 use awkernel_lib::{
     cpu::{num_cpu, CpuSet, NUM_MAX_CPU},
-    priority_queue::PriorityQueue,
     sync::mutex::{MCSNode, Mutex},
     verified::delta_list::DeltaList,
 };
@@ -25,6 +24,7 @@ use alloc::boxed::Box;
 
 mod clustered;
 mod edf;
+mod gedf;
 mod llft;
 pub(super) mod panicked;
 mod prioritized_fifo;
@@ -55,6 +55,12 @@ pub enum SchedulerType {
     /// tasks use their relative deadline in microseconds. Affinity is
     /// normalized in the same way as for EDF.
     LLFT(u64, CpuSet),
+    /// Global Earliest Deadline First (GEDF): `relative_deadline`.
+    ///
+    /// Every worker core may run the task. It orders tasks as
+    /// `EDF(relative_deadline, CpuSet::all())` does, but it has its own run
+    /// queue without CPU affinity, and a lower scheduler priority.
+    GEDF(u64),
     PrioritizedFIFO(u8),
     PrioritizedRR(u8),
     Panicked,
@@ -66,6 +72,7 @@ impl SchedulerType {
             (self, other),
             (SchedulerType::EDF(_, _), SchedulerType::EDF(_, _))
                 | (SchedulerType::LLFT(_, _), SchedulerType::LLFT(_, _))
+                | (SchedulerType::GEDF(_), SchedulerType::GEDF(_))
                 | (
                     SchedulerType::PrioritizedFIFO(_),
                     SchedulerType::PrioritizedFIFO(_)
@@ -107,14 +114,17 @@ impl SchedulerType {
 /// - The second highest priority.
 ///   - LLFT scheduler.
 /// - The third highest priority.
-///   - Prioritized FIFO scheduler.
+///   - GEDF scheduler.
 /// - The fourth highest priority.
+///   - Prioritized FIFO scheduler.
+/// - The fifth highest priority.
 ///   - Prioritized Round-Robin scheduler.
 /// - The lowest priority.
 ///   - Panicked scheduler.
-static PRIORITY_LIST: [SchedulerType; 5] = [
+static PRIORITY_LIST: [SchedulerType; 6] = [
     SchedulerType::EDF(0, CpuSet::empty()),
     SchedulerType::LLFT(0, CpuSet::empty()),
+    SchedulerType::GEDF(0),
     SchedulerType::PrioritizedFIFO(0),
     SchedulerType::PrioritizedRR(0),
     SchedulerType::Panicked,
@@ -336,7 +346,7 @@ fn claim_victim(
 
     // Only a strictly higher priority (scheduler priority, then task
     // priority; see `PriorityInfo`) preempts. Within a priority level the
-    // schedulers are FIFO (PrioritizedFIFO, EDF on equal deadlines) or
+    // schedulers are FIFO (PrioritizedFIFO, EDF/GEDF on equal deadlines) or
     // rotate by their own time quantum (PrioritizedRR), so a task woken
     // while an equal-priority task is running waits in the run queue
     // instead of displacing it. The quantum rotation is requested by
@@ -644,18 +654,26 @@ fn start_running(task: &Task, task_info: &mut TaskInfo) {
     set_current_task(awkernel_lib::cpu::cpu_id(), task.id);
 }
 
+/// A run queue without CPU affinity, as [`take_head_if`] uses it.
+trait HeadQueue {
+    /// Return the task at the head of the queue without removing it.
+    fn head(&self) -> Option<&Arc<Task>>;
+
+    /// Remove the task that `head` returns.
+    fn remove_head(&mut self);
+}
+
 /// The body of [`Scheduler::get_next_if`] for the schedulers whose run queue
-/// is a [`PriorityQueue`]. `task_of` returns the task of a queue entry.
+/// has no CPU affinity.
 ///
 /// Finished tasks at the head of the queue are discarded as `get_next()`
 /// does. The lock of the run queue must be held by the caller.
-fn take_head_if<T>(
-    queue: &mut PriorityQueue<T>,
-    task_of: impl Fn(&T) -> &Arc<Task>,
+fn take_head_if(
+    queue: &mut impl HeadQueue,
     pred: &dyn Fn(PriorityValue) -> bool,
 ) -> ConditionalNext {
     loop {
-        let Some(task) = queue.peek().map(|entry| task_of(entry).clone()) else {
+        let Some(task) = queue.head().cloned() else {
             return ConditionalNext::Empty;
         };
 
@@ -664,7 +682,7 @@ fn take_head_if<T>(
 
         if matches!(task_info.state, State::Terminated | State::Panicked) {
             drop(task_info);
-            queue.pop();
+            queue.remove_head();
             NUM_TASK_IN_QUEUE.fetch_sub(1, Ordering::Relaxed);
             continue;
         }
@@ -673,7 +691,7 @@ fn take_head_if<T>(
             return ConditionalNext::Rejected;
         }
 
-        queue.pop();
+        queue.remove_head();
         NUM_TASK_IN_QUEUE.fetch_sub(1, Ordering::Relaxed);
 
         start_running(&task, &mut task_info);
@@ -694,6 +712,7 @@ pub(crate) fn get_scheduler(sched_type: &SchedulerType) -> &'static dyn Schedule
         SchedulerType::PrioritizedRR(_) => &prioritized_rr::SCHEDULER,
         SchedulerType::EDF(_, _) => &edf::SCHEDULER,
         SchedulerType::LLFT(_, _) => &llft::SCHEDULER,
+        SchedulerType::GEDF(_) => &gedf::SCHEDULER,
         SchedulerType::Panicked => &panicked::SCHEDULER,
     }
 }

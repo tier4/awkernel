@@ -1,6 +1,6 @@
 //! A Priority Based RR scheduler
 
-use super::{take_head_if, ConditionalNext, Scheduler, SchedulerType, Task};
+use super::{take_head_if, ConditionalNext, HeadQueue, Scheduler, SchedulerType, Task};
 use crate::{
     scheduler::{
         get_priority, peek_next_task_priority, request_preemption, send_preemption_request, Claim,
@@ -36,6 +36,16 @@ impl PrioritizedRRData {
         Self {
             queue: PriorityQueue::new(),
         }
+    }
+}
+
+impl HeadQueue for PriorityQueue<PrioritizedRRTask> {
+    fn head(&self) -> Option<&Arc<Task>> {
+        self.peek().map(|entry| &entry.task)
+    }
+
+    fn remove_head(&mut self) {
+        self.pop();
     }
 }
 
@@ -124,7 +134,7 @@ impl Scheduler for PrioritizedRRScheduler {
         let mut data = self.data.lock(&mut node);
 
         match (*data).as_mut() {
-            Some(data) => take_head_if(&mut data.queue, |entry| &entry.task, pred),
+            Some(data) => take_head_if(&mut data.queue, pred),
             None => ConditionalNext::Empty,
         }
     }

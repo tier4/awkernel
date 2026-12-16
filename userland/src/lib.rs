@@ -73,6 +73,9 @@ pub async fn run_tasks() -> Result<(), Cow<'static, str>> {
     #[cfg(feature = "test_edf")]
     test_edf::run().await; // test for EDF scheduler
 
+    #[cfg(feature = "test_gedf")]
+    test_gedf::run().await; // test for Global Earliest Deadline First scheduler
+
     #[cfg(feature = "test_llft")]
     test_llft::run().await;
 
