@@ -13,7 +13,8 @@
 //! gives the EKF its initial pose; after that the EKF runs on the gyro odometer twist alone.
 //! `ekf_sink` sends the odometry to the host over UDP (see [`odometry_udp`]).
 //!
-//! Each node owns its state inside its closure; nothing is global.
+//! Each node owns its state inside its closure. The only static is the slot that hands the
+//! newest odometry from `ekf_sink` to the UDP sender task (`odometry_udp`).
 
 #![no_std]
 extern crate alloc;
@@ -151,7 +152,11 @@ pub async fn run() {
                     let mut node = MCSNode::new();
                     let mut core = core.lock(&mut node);
                     // Each call is one callback of the reference node. The vehicle twist
-                    // is given first because the IMU goes through one more node.
+                    // is given first because the IMU goes through one more node. As in the
+                    // reference, the twist callback fuses what is queued at that moment: the
+                    // IMU of the previous tick. So tick k outputs (twist k, IMU k-1), the
+                    // first tick outputs nothing, and a tick later than
+                    // `message_timeout_sec` after the previous one outputs nothing either.
                     let after_twist = core.on_vehicle_twist(vehicle_twist, now);
                     let after_imu = core.on_imu(imu, now);
                     let twist = match (after_twist, after_imu) {
