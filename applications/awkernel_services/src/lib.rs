@@ -15,21 +15,21 @@ pub async fn run() {
     awkernel_async_lib::spawn(
         BUFFERED_LOGGER_NAME.into(),
         buffered_logger::run(),
-        awkernel_async_lib::scheduler::SchedulerType::system_default(0),
+        awkernel_async_lib::scheduler::SchedulerType::system_service(),
     )
     .await;
 
     awkernel_async_lib::spawn(
         NETWORK_SERVICE_NAME.into(),
         network_service::run(),
-        awkernel_async_lib::scheduler::SchedulerType::system_default(0),
+        awkernel_async_lib::scheduler::SchedulerType::system_service(),
     )
     .await;
 
     awkernel_async_lib::spawn(
         DISPLAY_SERVICE_NAME.into(),
         awkernel_display::run(),
-        awkernel_async_lib::scheduler::SchedulerType::system_default(0),
+        awkernel_async_lib::scheduler::SchedulerType::system_service(),
     )
     .await;
 
@@ -39,7 +39,7 @@ pub async fn run() {
 
 #[cfg(feature = "dvfs")]
 pub async fn run_with_freq(freq: u64) {
-    let scheduler = awkernel_async_lib::scheduler::SchedulerType::system_default(0);
+    let scheduler = awkernel_async_lib::scheduler::SchedulerType::system_service();
 
     awkernel_async_lib::spawn_with_freq(
         BUFFERED_LOGGER_NAME.into(),

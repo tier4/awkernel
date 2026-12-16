@@ -6,10 +6,23 @@ else
 	OPT = --features debug
 endif
 
-# Schedulers to build, e.g. SCHED="gedf prioritized_rr". All of them if unset.
+# Schedulers to build, e.g. SCHED="gedf prioritized_fifo". All of them if unset.
 # See the `sched_*` features of awkernel_async_lib.
 ifneq ($(strip $(SCHED)),)
-	SCHED_OPT = --no-default-features $(addprefix --features sched_,$(SCHED))
+	SCHED_OPT = --no-default-features $(addprefix --features sched_,$(SCHED) $(SYSTEM_SCHED))
+endif
+
+# Scheduler of the main task and the services, and their priorities (0 - 31),
+# e.g. SYSTEM_SCHED=gedf. The defaults are prioritized_fifo, MAIN_PRIORITY=31,
+# and SERVICE_PRIORITY=16. See SchedulerType::system_main().
+ifneq ($(strip $(SYSTEM_SCHED)),)
+export AWKERNEL_SYSTEM_SCHED = $(strip $(SYSTEM_SCHED))
+endif
+ifneq ($(strip $(MAIN_PRIORITY)),)
+export AWKERNEL_MAIN_PRIORITY = $(strip $(MAIN_PRIORITY))
+endif
+ifneq ($(strip $(SERVICE_PRIORITY)),)
+export AWKERNEL_SERVICE_PRIORITY = $(strip $(SERVICE_PRIORITY))
 endif
 
 ifeq ($(BSP),raspi3)

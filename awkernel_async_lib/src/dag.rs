@@ -2169,6 +2169,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "sched_prioritized_fifo")]
     #[test]
     fn public_registration_validates_the_combined_wcet_of_all_reactor_types() {
         use futures::FutureExt;
@@ -2184,7 +2185,7 @@ mod tests {
                 "timing_source".into(),
                 || (1,),
                 alloc::vec![source_topic.clone()],
-                SchedulerType::system_default(0),
+                SchedulerType::PrioritizedFIFO(0),
                 Duration::from_millis(100),
                 Some(Duration::from_millis(50)),
             )
@@ -2194,7 +2195,7 @@ mod tests {
                 |value| value,
                 alloc::vec![source_topic],
                 alloc::vec![sink_topic.clone()],
-                SchedulerType::system_default(0),
+                SchedulerType::PrioritizedFIFO(0),
                 Some(Duration::from_millis(40)),
             )
             .await;
@@ -2202,7 +2203,7 @@ mod tests {
                 "timing_sink".into(),
                 |_| {},
                 alloc::vec![sink_topic],
-                SchedulerType::system_default(0),
+                SchedulerType::PrioritizedFIFO(0),
                 Duration::from_millis(100),
                 Some(Duration::from_millis(30)),
             )

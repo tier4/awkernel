@@ -134,15 +134,32 @@ Each scheduler is compiled only if its cargo feature of `awkernel_async_lib` is 
 All schedulers are enabled by default. To select some of them, set `SCHED` to their names without the prefix `sched_`.
 
 ```shell
-$ make x86_64 RELEASE=1 SCHED="gedf prioritized_rr"
+$ make x86_64 RELEASE=1 SCHED="gedf prioritized_fifo"
 ```
 
-With cargo, disable the default features of `awkernel_userland` and enable the features of the same names, for example `cargo check_x86 --no-default-features --features sched_gedf`.
+With cargo, disable the default features of `awkernel_userland` and enable the features of the same names, for example `cargo check_x86 --no-default-features --features sched_gedf,sched_prioritized_fifo`.
 
 - At least one scheduler must be enabled; otherwise, the build fails.
 - A disabled scheduler has no variant in `SchedulerType`, so using it is a compile error. A crate that uses a scheduler must therefore enable its feature in its own `Cargo.toml`. Because cargo unifies features, enabling an application also enables the schedulers it uses, even if `SCHED` does not name them.
-- The main task, the services, and the shell use `SchedulerType::system_default(priority)`, so they run with any selection. It is the first enabled scheduler of PrioritizedFIFO, PrioritizedRR, GEDF, EDF, and LLFT. The last three have no fixed priority, so they get a relative deadline of `(32 - priority) * 100` ms.
-- EDF, LLFT, and GEDF do not work on 32-bit targets, because `PriorityInfo` has only 24 bits for the priority of a task there. A 32-bit build needs PrioritizedFIFO or PrioritizedRR.
+### Scheduler of the Main Task and the Services
+
+The main task, which runs the userland, uses `SchedulerType::system_main()`, and the services, including the shell, use `SchedulerType::system_service()`. Both are PrioritizedFIFO by default. The priority of the main task is 31, the highest, because it only starts the applications and then finishes. The priority of the services is 16. The following variables change them at build time.
+
+| make variable      | environment variable        | value                                                                      | default            |
+| ------------------ | --------------------------- | -------------------------------------------------------------------------- | ------------------ |
+| `SYSTEM_SCHED`     | `AWKERNEL_SYSTEM_SCHED`     | `edf`, `llft`, `gedf`, `prioritized_fifo`, or `prioritized_rr`             | `prioritized_fifo` |
+| `MAIN_PRIORITY`    | `AWKERNEL_MAIN_PRIORITY`    | Priority of the main task, from 0 (lowest) to 31 (highest)                 | 31                 |
+| `SERVICE_PRIORITY` | `AWKERNEL_SERVICE_PRIORITY` | Priority of the services and the shell, from 0 (lowest) to 31 (highest)    | 16                 |
+
+```shell
+$ make x86_64 RELEASE=1 SCHED="gedf prioritized_rr" SYSTEM_SCHED=gedf SERVICE_PRIORITY=0
+```
+
+- With the default, a PrioritizedFIFO task of an application precedes the services if its priority is 17 or higher, and it waits for them if its priority is 15 or lower. A service yields while it has work to do, but a task of a lower priority does not run on that core until the work is done.
+- EDF, LLFT, and GEDF have no fixed priority, so they get a relative deadline of `(32 - priority) * 100` ms.
+- `make` also enables the scheduler that `SYSTEM_SCHED` names. With cargo, enable its feature as well.
+- The build of the kernel fails if a value is invalid or the scheduler is not enabled. In particular, `SYSTEM_SCHED` is required if PrioritizedFIFO is disabled.
+- EDF, LLFT, and GEDF do not work on 32-bit targets, because `PriorityInfo` has only 24 bits for the priority of a task there. `SYSTEM_SCHED` must be `prioritized_fifo` or `prioritized_rr`.
 
 ### EDF Scheduler
 

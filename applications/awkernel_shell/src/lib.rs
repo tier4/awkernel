@@ -29,7 +29,7 @@ pub fn init() {
     let task_id = task::spawn(
         SERVICE_NAME.into(),
         console_handler(),
-        SchedulerType::system_default(0),
+        SchedulerType::system_service(),
     );
 
     enable_recv_interrupt(task_id);
@@ -37,7 +37,7 @@ pub fn init() {
 
 #[cfg(feature = "dvfs")]
 pub fn init_with_freq(freq: u64) {
-    let scheduler = SchedulerType::system_default(0);
+    let scheduler = SchedulerType::system_service();
     let task_id = task::spawn_with_freq(SERVICE_NAME.into(), console_handler(), scheduler, freq);
     enable_recv_interrupt(task_id);
 }

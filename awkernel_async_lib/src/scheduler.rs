@@ -18,6 +18,7 @@ use crate::{
 use alloc::sync::Arc;
 use awkernel_lib::{
     cpu::{num_cpu, CpuSet, NUM_MAX_CPU},
+    priority_queue::HIGHEST_PRIORITY,
     sync::mutex::{MCSNode, Mutex},
     verified::delta_list::DeltaList,
 };
@@ -48,16 +49,6 @@ mod prioritized_rr;
 )))]
 compile_error!(
     "No scheduler is enabled. Enable at least one `sched_*` feature of awkernel_async_lib, or `sched_all`."
-);
-
-// `PriorityInfo` has only 24 bits for the priority of a task on 32-bit
-// targets, which cannot hold an absolute deadline.
-#[cfg(all(
-    target_pointer_width = "32",
-    not(any(feature = "sched_prioritized_fifo", feature = "sched_prioritized_rr"))
-))]
-compile_error!(
-    "The deadline-based schedulers do not work on 32-bit targets. Enable `sched_prioritized_fifo` or `sched_prioritized_rr`."
 );
 
 static SLEEPING: Mutex<SleepingTasks> = Mutex::new(SleepingTasks::new());
@@ -118,40 +109,44 @@ impl SchedulerType {
         }
     }
 
-    /// Return the scheduler for the tasks of the system, such as the main task
-    /// and the services, which must run whichever schedulers are enabled.
+    /// Return the scheduler of the main task, which runs the userland.
     ///
-    /// `priority` is between 0 (lowest) and 31 (highest). This is the first
-    /// enabled scheduler of PrioritizedFIFO, PrioritizedRR, GEDF, EDF, and
-    /// LLFT. The deadline-based schedulers have no fixed priority, so they get
-    /// a relative deadline that is shorter for a higher priority: from 100 ms
-    /// for 31 to 3.2 s for 0.
-    pub const fn system_default(priority: u8) -> Self {
-        #[cfg(feature = "sched_prioritized_fifo")]
-        return SchedulerType::PrioritizedFIFO(priority);
+    /// It is PrioritizedFIFO with the priority 31, the highest, by default,
+    /// because the main task only starts the applications and then finishes.
+    /// These environment variables change it at build time.
+    ///
+    /// - `AWKERNEL_SYSTEM_SCHED`: the name of the scheduler, i.e. the name of
+    ///   its cargo feature without `sched_`. The services use it too.
+    /// - `AWKERNEL_MAIN_PRIORITY`: the priority from 0 (lowest) to 31
+    ///   (highest). The deadline-based schedulers have no fixed priority, so
+    ///   they use a relative deadline of `(32 - priority) * 100` ms.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a variable is invalid, or the scheduler is not enabled. The
+    /// kernel calls this in a constant, so that the build fails instead.
+    pub const fn system_main() -> Self {
+        system_scheduler(
+            option_env!("AWKERNEL_SYSTEM_SCHED"),
+            option_env!("AWKERNEL_MAIN_PRIORITY"),
+            DEFAULT_MAIN_PRIORITY,
+        )
+    }
 
-        #[cfg(all(
-            feature = "sched_prioritized_rr",
-            not(feature = "sched_prioritized_fifo")
-        ))]
-        return SchedulerType::PrioritizedRR(priority);
-
-        #[cfg(not(any(feature = "sched_prioritized_fifo", feature = "sched_prioritized_rr")))]
-        {
-            let relative_deadline = system_relative_deadline(priority);
-
-            #[cfg(feature = "sched_gedf")]
-            return SchedulerType::GEDF(relative_deadline);
-
-            #[cfg(all(feature = "sched_edf", not(feature = "sched_gedf")))]
-            return SchedulerType::EDF(relative_deadline, CpuSet::all());
-
-            #[cfg(all(
-                feature = "sched_llft",
-                not(any(feature = "sched_gedf", feature = "sched_edf"))
-            ))]
-            return SchedulerType::LLFT(relative_deadline, CpuSet::all());
-        }
+    /// Return the scheduler of the services, including the shell.
+    ///
+    /// This is the same as [`SchedulerType::system_main`], but the priority is
+    /// 16 by default, and `AWKERNEL_SERVICE_PRIORITY` sets it.
+    ///
+    /// # Panics
+    ///
+    /// See [`SchedulerType::system_main`].
+    pub const fn system_service() -> Self {
+        system_scheduler(
+            option_env!("AWKERNEL_SYSTEM_SCHED"),
+            option_env!("AWKERNEL_SERVICE_PRIORITY"),
+            DEFAULT_SERVICE_PRIORITY,
+        )
     }
 
     /// Return the priority of a fixed-priority scheduler, i.e. PrioritizedFIFO
@@ -207,16 +202,80 @@ impl SchedulerType {
     }
 }
 
-/// The relative deadline in microseconds that `SchedulerType::system_default`
-/// uses for `priority`.
-#[cfg(any(
-    test,
-    not(any(feature = "sched_prioritized_fifo", feature = "sched_prioritized_rr"))
-))]
+/// The default priority of the main task.
+const DEFAULT_MAIN_PRIORITY: u8 = HIGHEST_PRIORITY;
+
+/// The default priority of the services. It is in the middle, so that an
+/// application can choose a higher or a lower one.
+const DEFAULT_SERVICE_PRIORITY: u8 = 16;
+
+/// Return the scheduler `name` with `priority`. Both are the values of the
+/// environment variables, and an empty one counts as unset. An unset
+/// `priority` is `default_priority`.
+///
+/// # Panics
+///
+/// See [`SchedulerType::system_main`].
+const fn system_scheduler(
+    name: Option<&str>,
+    priority: Option<&str>,
+    default_priority: u8,
+) -> SchedulerType {
+    let priority = match priority {
+        None => default_priority,
+        Some(priority) if priority.is_empty() => default_priority,
+        Some(priority) => match u8::from_str_radix(priority, 10) {
+            Ok(priority) if priority <= HIGHEST_PRIORITY => priority,
+            _ => panic!(
+                "MAIN_PRIORITY and SERVICE_PRIORITY (AWKERNEL_*_PRIORITY) must be between 0 and 31."
+            ),
+        },
+    };
+
+    let name = match name {
+        Some(name) if !name.is_empty() => name,
+        _ => {
+            if cfg!(not(feature = "sched_prioritized_fifo")) {
+                panic!(
+                    "PrioritizedFIFO, the default scheduler of the main task and the services, is not enabled. Set SYSTEM_SCHED (AWKERNEL_SYSTEM_SCHED) to an enabled scheduler."
+                );
+            }
+            "prioritized_fifo"
+        }
+    };
+
+    match name.as_bytes() {
+        #[cfg(feature = "sched_prioritized_fifo")]
+        b"prioritized_fifo" => SchedulerType::PrioritizedFIFO(priority),
+        #[cfg(feature = "sched_prioritized_rr")]
+        b"prioritized_rr" => SchedulerType::PrioritizedRR(priority),
+        #[cfg(feature = "sched_gedf")]
+        b"gedf" => SchedulerType::GEDF(system_relative_deadline(priority)),
+        #[cfg(feature = "sched_edf")]
+        b"edf" => SchedulerType::EDF(system_relative_deadline(priority), CpuSet::all()),
+        #[cfg(feature = "sched_llft")]
+        b"llft" => SchedulerType::LLFT(system_relative_deadline(priority), CpuSet::all()),
+        _ => panic!(
+            "SYSTEM_SCHED (AWKERNEL_SYSTEM_SCHED) must be an enabled scheduler: edf, llft, gedf, prioritized_fifo, or prioritized_rr."
+        ),
+    }
+}
+
+/// The relative deadline in microseconds that `system_scheduler` uses for
+/// `priority`.
+///
+/// # Panics
+///
+/// Panics on 32-bit targets. `PriorityInfo` has only 24 bits for the priority
+/// of a task there, which cannot hold an absolute deadline.
+#[cfg(any(feature = "sched_edf", feature = "sched_llft", feature = "sched_gedf"))]
 const fn system_relative_deadline(priority: u8) -> u64 {
+    if cfg!(target_pointer_width = "32") {
+        panic!("SYSTEM_SCHED (AWKERNEL_SYSTEM_SCHED) must be prioritized_fifo or prioritized_rr on 32-bit targets.");
+    }
+
     const UNIT: u64 = 100_000;
-    let highest = awkernel_lib::priority_queue::HIGHEST_PRIORITY;
-    (highest.saturating_sub(priority) as u64 + 1) * UNIT
+    (HIGHEST_PRIORITY - priority + 1) as u64 * UNIT
 }
 
 /// # Priority
@@ -1104,26 +1163,64 @@ mod tests {
         assert!(get_priority(&gedf) > get_priority(&SchedulerType::PrioritizedFIFO(0)));
     }
 
+    #[cfg(feature = "sched_prioritized_fifo")]
     #[test]
-    fn system_default_is_an_enabled_scheduler() {
-        let scheduler = SchedulerType::system_default(3);
-        assert!(!scheduler.equals(&SchedulerType::Panicked));
-        assert!(get_scheduler(&scheduler)
-            .scheduler_name()
-            .equals(&scheduler));
-
-        #[cfg(feature = "sched_prioritized_fifo")]
-        assert_eq!(scheduler, SchedulerType::PrioritizedFIFO(3));
-        #[cfg(not(feature = "sched_prioritized_fifo"))]
-        assert!(scheduler
-            .fixed_priority()
-            .is_none_or(|priority| priority == 3));
+    fn system_scheduler_is_prioritized_fifo_by_default() {
+        let default = SchedulerType::PrioritizedFIFO(16);
+        assert_eq!(system_scheduler(None, None, 16), default);
+        assert_eq!(system_scheduler(Some(""), Some(""), 16), default);
+        assert_eq!(
+            system_scheduler(None, Some("31"), 16),
+            SchedulerType::PrioritizedFIFO(31)
+        );
     }
 
     #[test]
-    fn system_deadline_is_shorter_for_higher_priority() {
-        assert_eq!(system_relative_deadline(31), 100_000);
-        assert_eq!(system_relative_deadline(0), 3_200_000);
-        assert_eq!(system_relative_deadline(u8::MAX), 100_000);
+    fn main_task_has_the_highest_priority_by_default() {
+        assert_eq!(DEFAULT_MAIN_PRIORITY, 31);
+        assert_eq!(DEFAULT_SERVICE_PRIORITY, 16);
+    }
+
+    #[cfg(not(feature = "sched_prioritized_fifo"))]
+    #[test]
+    #[should_panic(expected = "is not enabled")]
+    fn system_scheduler_must_be_set_without_prioritized_fifo() {
+        system_scheduler(None, None, 16);
+    }
+
+    #[test]
+    fn system_scheduler_is_selected_by_name() {
+        #[cfg(feature = "sched_prioritized_rr")]
+        assert_eq!(
+            system_scheduler(Some("prioritized_rr"), Some("0"), 16),
+            SchedulerType::PrioritizedRR(0)
+        );
+        #[cfg(feature = "sched_gedf")]
+        assert_eq!(
+            system_scheduler(Some("gedf"), None, 16),
+            SchedulerType::GEDF(1_600_000)
+        );
+        #[cfg(feature = "sched_edf")]
+        assert_eq!(
+            system_scheduler(Some("edf"), Some("31"), 16),
+            SchedulerType::EDF(100_000, CpuSet::all())
+        );
+        #[cfg(feature = "sched_llft")]
+        assert_eq!(
+            system_scheduler(Some("llft"), Some("0"), 16),
+            SchedulerType::LLFT(3_200_000, CpuSet::all())
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "must be an enabled scheduler")]
+    fn unknown_system_scheduler_is_rejected() {
+        system_scheduler(Some("fifo"), None, 16);
+    }
+
+    #[test]
+    #[should_panic(expected = "between 0 and 31")]
+    fn system_priority_out_of_range_is_rejected() {
+        system_scheduler(None, Some("32"), 16);
     }
 }

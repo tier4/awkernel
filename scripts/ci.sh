@@ -23,12 +23,12 @@ done
 # it disables the preemption.
 for s in edf llft gedf prioritized_fifo prioritized_rr; do
     for t in x86 std; do
-        cargo "clippy_$t" --no-default-features --features "sched_$s" -- --deny warnings
+        AWKERNEL_SYSTEM_SCHED="$s" cargo "clippy_$t" --no-default-features --features "sched_$s" -- --deny warnings
     done
 done
 # The deadline-based schedulers do not work on 32-bit targets.
 for s in prioritized_fifo prioritized_rr; do
-    cargo clippy_rv32 --no-default-features --features "sched_$s" -- --deny warnings
+    AWKERNEL_SYSTEM_SCHED="$s" cargo clippy_rv32 --no-default-features --features "sched_$s" -- --deny warnings
 done
 
 make udeps
