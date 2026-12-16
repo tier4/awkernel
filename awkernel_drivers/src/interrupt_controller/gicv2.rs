@@ -102,8 +102,8 @@ impl GICv2 {
         for i in 0..div_ceil(gic.max_it as usize, 4) {
             let base = gicd_base + i * 4;
 
-            if i < 8 {
-                // GICD_ITARGETSR0 to GICD_ITARGETSR7 are read-only.
+            // GICD_ITARGETSR0 to GICD_ITARGETSR7 are read-only.
+            if i >= 8 {
                 registers::GICD_ITARGETSR.write(0x01010101, base);
             }
 
