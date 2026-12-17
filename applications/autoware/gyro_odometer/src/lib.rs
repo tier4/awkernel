@@ -74,6 +74,20 @@
 //!   100 times while the other queue stays empty and neither times out.
 //! - **Transforms come from a [`TransformListener`]** given at construction (for example a
 //!   static IMU mounting transform) instead of the ROS TF tree.
+//! - **The IMU is rotated into `output_frame`, not out of it.** Here
+//!   `get_latest_transform(imu_frame, output_frame)` is the transform that maps vectors in
+//!   `imu_frame` into `output_frame` (the convention `imu_corrector` already uses), and it is
+//!   applied to the angular velocity. The reference makes the same call, but
+//!   `autoware_utils_tf::TransformListener::get_latest_transform(from, to)` forwards it
+//!   unchanged to tf2 `lookupTransform(target_frame, source_frame)`, so `imu_frame` becomes the
+//!   target: the reference applies the `output_frame` → `imu_frame` transform, the inverse of
+//!   the IMU mounting rotation, to IMU vectors. Both agree when the rotation is its own inverse
+//!   (identity, 180° about any axis) and, for `angular.z` only, when it is about z alone (yaw).
+//!   They differ otherwise: with `base_link` → `imu_link` rolled +90° and an angular velocity
+//!   of (0.1, 0.2, 0.3) rad/s, this port gives `angular.z` = +0.2 and the reference −0.2.
+//!   This port keeps the physical rotation because `angular.z` is the yaw rate the EKF
+//!   integrates, and the inverse puts the roll and pitch rates into it with the wrong sign
+//!   whenever the IMU is tilted.
 //! - **No diagnostics topic.** The reasons the reference reports through diagnostics are the
 //!   [`NoOutput`] variants.
 //!
@@ -121,7 +135,7 @@ const STOP_LINEAR_VELOCITY_THRESHOLD: f64 = 0.01;
 pub struct GyroOdometerConfig {
     /// Frame of the output twist. Angular velocities are transformed into it.
     pub output_frame: &'static str,
-    /// Maximum distance [s] between `now` and the latest received stamp of each input.
+    /// Maximum distance \[s\] between `now` and the latest received stamp of each input.
     pub message_timeout_sec: f64,
     /// Maximum number of messages kept in each input queue (not in the reference).
     pub queue_size: usize,
@@ -819,6 +833,34 @@ mod tests {
         assert_close(twist.twist.twist.angular.y, 0.1);
         assert_close(twist.twist.twist.angular.z, 0.3);
         assert_eq!(angular_covariance(twist), [3.0, 3.0, 3.0]);
+    }
+
+    // IMU rolled +90 deg relative to base_link (static TF parent base_link, child imu_link).
+    // A vector (x, y, z) in imu_link is (x, -z, y) in base_link. This is the case that tells
+    // the physical rotation from its inverse in angular.z: the inverse, which the reference
+    // applies, would give (x, z, -y) = (0.1, 0.3, -0.2). See "Deliberate differences".
+    #[test]
+    fn rotates_angular_velocity_with_rolled_mounting_into_base_link() {
+        let mut listener = MockTransformListener::new();
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+        listener.add_transform(
+            "imu_link",
+            "base_link",
+            Transform::try_new(Vector3::zeros(), Quaternion::new(c, c, 0.0, 0.0)).unwrap(),
+        );
+        let mut core = core_with(GyroOdometerConfig::default(), listener);
+
+        let imu = |t| imu_at("imu_link", t, Vector3::new(0.1, 0.2, 0.3), [0.0; 3]);
+        assert!(core.on_imu(imu(T0), T0).is_err());
+        assert!(core
+            .on_vehicle_twist(vehicle_twist_at(T0, 1.0, 0.0), T0)
+            .is_err());
+        let output = core.on_imu(imu(T0 + MS), T0 + MS).expect("pair completed");
+
+        let angular = output.twist_with_covariance_raw.twist.twist.angular;
+        assert_close(angular.x, 0.1);
+        assert_close(angular.y, -0.3);
+        assert_close(angular.z, 0.2);
     }
 
     // An IMU mounted upside down (roll 180 deg) flips the sign of y and z.
