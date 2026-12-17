@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-756ba19d.js";
+            window.path_to_searchindex_js = "../searchindex-0cadd751.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-d50d7687.js"></script>
@@ -191,8 +191,11 @@
     /// Disable the reception interrupt.
     fn disable_recv_interrupt(&amp;mut self);
 
-    /// Acknowledge to the reception interrupt.
-    fn acknowledge_recv_interrupt(&amp;mut self);
+    /// Return a function that acknowledges the reception interrupt.
+    ///
+    /// The function is called by the interrupt handler without the lock of the
+    /// console, so it must be safe to call while another CPU uses the console.
+    fn recv_interrupt_acknowledger(&amp;self) -&gt; Box&lt;dyn Fn() + Send + Sync&gt;;
 
     /// Get IRQ#.
     fn irq_id(&amp;self) -&gt; u16;
@@ -222,7 +225,7 @@
 <tr><td><code>fn disable()</code></td><td>Disable the console.</td></tr>
 <tr><td><code>fn enable_recv_interrupt()</code></td><td>Enable the reception interrupt.</td></tr>
 <tr><td><code>fn disable_recv_interrupt()</code></td><td>Disable the reception interrupt.</td></tr>
-<tr><td><code>fn acknowledge_recv_interrupt()</code></td><td>Acknowledge to the reception interrupt.</td></tr>
+<tr><td><code>fn recv_interrupt_acknowledger() -&gt; Option&lt;Box&lt;dyn Fn() + Send + Sync&gt;&gt;</code></td><td>Return a function that acknowledges the reception interrupt without locking the console.</td></tr>
 <tr><td><code>fn irq_id()</code></td><td>Get IRQ#.</td></tr>
 <tr><td><code>fn get()</code></td><td>Read a byte.</td></tr>
 <tr><td><code>fn put(data: u8)</code></td><td>Write a byte.</td></tr>
@@ -267,8 +270,8 @@ impl Console for Uart {
         self.port.disable_interrupt();
     }
 
-    fn acknowledge_recv_interrupt(&amp;mut self) {
-        // nothing to do
+    fn recv_interrupt_acknowledger(&amp;self) -&gt; Box&lt;dyn Fn() + Send + Sync&gt; {
+        Box::new(|| ()) // nothing to do
     }
 
     fn irq_id(&amp;self) -&gt; u16 {
@@ -307,15 +310,19 @@ and it implements the <code>Console</code> trait as follows.</p>
     }
 
     fn enable_recv_interrupt(&amp;mut self) {
-        registers::UART0_IMSC.setbits(IMSC_RXIM, self.base_addr);
+        registers::UART0_IMSC.setbits(IMSC_RXIM | IMSC_RTIM, self.base_addr);
     }
 
     fn disable_recv_interrupt(&amp;mut self) {
-        registers::UART0_IMSC.clrbits(IMSC_RXIM, self.base_addr);
+        registers::UART0_IMSC.clrbits(IMSC_RXIM | IMSC_RTIM, self.base_addr);
     }
 
-    fn acknowledge_recv_interrupt(&amp;mut self) {
-        registers::UART0_ICR.write(registers::ICR::RXIC, self.base_addr);
+    fn recv_interrupt_acknowledger(&amp;self) -&gt; Box&lt;dyn Fn() + Send + Sync&gt; {
+        use registers::ICR;
+        let base_addr = self.base_addr;
+
+        // `UART0_ICR` is write-1-to-clear, so no lock is needed.
+        Box::new(move || registers::UART0_ICR.write(ICR::RXIC | ICR::RTIC, base_addr))
     }
 
     fn irq_id(&amp;self) -&gt; u16 {

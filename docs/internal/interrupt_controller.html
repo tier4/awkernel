@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-756ba19d.js";
+            window.path_to_searchindex_js = "../searchindex-0cadd751.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-d50d7687.js"></script>
@@ -180,21 +180,27 @@ It is defined in <a href="https://github.com/tier4/awkernel/blob/main/awkernel_l
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>pub trait InterruptController: Sync + Send {
-    fn enable_irq(&amp;mut self, irq: u16);
-    fn disable_irq(&amp;mut self, irq: u16);
+    /// Enable the interrupt.
+    fn enable_irq(&amp;mut self, irq: u16) -&gt; Result&lt;(), &amp;'static str&gt;;
+
+    /// Disable the interrupt.
+    fn disable_irq(&amp;mut self, irq: u16) -&gt; Result&lt;(), &amp;'static str&gt;;
+
     fn pending_irqs(&amp;self) -&gt; Box&lt;dyn Iterator&lt;Item = u16&gt;&gt;;
 
     /// Send an inter-process interrupt to `target` CPU.
-    fn send_ipi(&amp;mut self, irq: u16, cpu_id: u32);
+    fn send_ipi(&amp;mut self, irq: u16, cpu_id: u32) -&gt; Result&lt;(), &amp;'static str&gt;;
 
     /// Send an inter-process interrupt to all CPUs.
-    fn send_ipi_broadcast(&amp;mut self, irq: u16);
+    fn send_ipi_broadcast(&amp;mut self, irq: u16) -&gt; Result&lt;(), &amp;'static str&gt;;
 
     /// Send an inter-process interrupt to all CPUs except the sender CPU.
-    fn send_ipi_broadcast_without_self(&amp;mut self, irq: u16);
+    fn send_ipi_broadcast_without_self(&amp;mut self, irq: u16) -&gt; Result&lt;(), &amp;'static str&gt;;
 
     /// Initialization for non-primary core.
-    fn init_non_primary(&amp;mut self) {}
+    fn init_non_primary(&amp;mut self) -&gt; Result&lt;(), &amp;'static str&gt; {
+        Ok(())
+    }
 
     /// End of interrupt.
     /// This will be used by only x86_64.
@@ -223,6 +229,13 @@ It is defined in <a href="https://github.com/tier4/awkernel/blob/main/awkernel_l
     }
 }
 <span class="boring">}</span></code></pre>
+<p>The methods of <code>InterruptController</code> are called with the lock of the interrupt controller held,
+so they must not use <code>log</code>.
+The buffered logger wakes its task, and waking a task can call <code>send_ipi</code>,
+which locks the interrupt controller again on the same CPU and deadlocks.
+Return an error instead, and the caller logs it after releasing the lock.
+The errors of <code>send_ipi*</code> must not be logged even after that if the caller may be called by the logger,
+because the logger calls <code>send_ipi</code> with its own lock held.</p>
 <p>Some related functions are defined in <a href="https://github.com/tier4/awkernel/blob/main/awkernel_lib/src/interrupt.rs">awkernel_lib/src/interrupt.rs</a> as follows.</p>
 <div class="table-wrapper">
 <table>
@@ -234,9 +247,9 @@ It is defined in <a href="https://github.com/tier4/awkernel/blob/main/awkernel_l
 <tr><td><code>fn get_handlers() -&gt; BTreeMap&lt;u16, Cow&lt;'static, str&gt;&gt;</code></td><td>Return the list of IRQs and their handlers.</td></tr>
 <tr><td><code>fn enable_irq(irq: u16)</code></td><td>Enable the interrupt.</td></tr>
 <tr><td><code>fn disable_irq(irq: u16)</code></td><td>Disable the interrupt.</td></tr>
-<tr><td><code>fn send_ipi(irq: u16, cpu_id: u32)</code></td><td>Send an inter-process interrupt to <code>cpu_id</code> CPU.</td></tr>
-<tr><td><code>fn send_ipi_broadcast(irq: u16)</code></td><td>Send an inter-process interrupt to all CPUs.</td></tr>
-<tr><td><code>fn send_ipi_broadcast_without_self(irq: u16)</code></td><td>Send an inter-process interrupt to all CPUs except the sender CPU.</td></tr>
+<tr><td><code>fn send_ipi(irq: u16, target: u32) -&gt; Result&lt;(), &amp;'static str&gt;</code></td><td>Send an inter-process interrupt to <code>target</code> CPU.</td></tr>
+<tr><td><code>fn send_ipi_broadcast(irq: u16) -&gt; Result&lt;(), &amp;'static str&gt;</code></td><td>Send an inter-process interrupt to all CPUs.</td></tr>
+<tr><td><code>fn send_ipi_broadcast_without_self(irq: u16) -&gt; Result&lt;(), &amp;'static str&gt;</code></td><td>Send an inter-process interrupt to all CPUs except the sender CPU.</td></tr>
 <tr><td><code>fn register_handler_pcie_msi&lt;F&gt;(...) -&gt; Result&lt;IRQ, &amp;'static str&gt;</code></td><td>Register a handler for PCIe MSI or MSI-X interrupt.</td></tr>
 <tr><td><code>fn handle_irq(irq: u16)</code></td><td>Handle the interrupt.</td></tr>
 <tr><td><code>fn handle_irqs()</code></td><td>Handle all pending interrupts.</td></tr>
@@ -412,10 +425,11 @@ machine software interrupts (<code>mie.MSIE</code>) so the core can receive IPIs
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>impl InterruptController for RiscvPlic {
-    fn enable_irq(&amp;mut self, irq: u16) {
+    fn enable_irq(&amp;mut self, irq: u16) -&gt; Result&lt;(), &amp;'static str&gt; {
         self.set_priority(irq, 1);
         let context = self.get_supervisor_context();
         self.enable_interrupt(context, irq);
+        Ok(())
     }
 
     fn pending_irqs(&amp;self) -&gt; Box&lt;dyn Iterator&lt;Item = u16&gt;&gt; {

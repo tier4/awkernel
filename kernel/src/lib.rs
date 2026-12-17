@@ -78,7 +78,7 @@ fn main<Info: Debug>(kernel_info: KernelInfo<Info>) {
         task::spawn(
             "main".into(),
             unsafe { __awkernel_user_main() },
-            SchedulerType::PrioritizedFIFO(31),
+            SchedulerType::system_main(),
         );
 
         PRIMARY_READY.store(true, Ordering::SeqCst);

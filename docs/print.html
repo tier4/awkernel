@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-756ba19d.js";
+            window.path_to_searchindex_js = "searchindex-0cadd751.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-d50d7687.js"></script>
@@ -246,8 +246,11 @@ memory multiprocessors. ACM Trans. Comput. Syst., 9(1), Feb. 1991.</li>
     /// Disable the reception interrupt.
     fn disable_recv_interrupt(&amp;mut self);
 
-    /// Acknowledge to the reception interrupt.
-    fn acknowledge_recv_interrupt(&amp;mut self);
+    /// Return a function that acknowledges the reception interrupt.
+    ///
+    /// The function is called by the interrupt handler without the lock of the
+    /// console, so it must be safe to call while another CPU uses the console.
+    fn recv_interrupt_acknowledger(&amp;self) -&gt; Box&lt;dyn Fn() + Send + Sync&gt;;
 
     /// Get IRQ#.
     fn irq_id(&amp;self) -&gt; u16;
@@ -277,7 +280,7 @@ memory multiprocessors. ACM Trans. Comput. Syst., 9(1), Feb. 1991.</li>
 <tr><td><code>fn disable()</code></td><td>Disable the console.</td></tr>
 <tr><td><code>fn enable_recv_interrupt()</code></td><td>Enable the reception interrupt.</td></tr>
 <tr><td><code>fn disable_recv_interrupt()</code></td><td>Disable the reception interrupt.</td></tr>
-<tr><td><code>fn acknowledge_recv_interrupt()</code></td><td>Acknowledge to the reception interrupt.</td></tr>
+<tr><td><code>fn recv_interrupt_acknowledger() -&gt; Option&lt;Box&lt;dyn Fn() + Send + Sync&gt;&gt;</code></td><td>Return a function that acknowledges the reception interrupt without locking the console.</td></tr>
 <tr><td><code>fn irq_id()</code></td><td>Get IRQ#.</td></tr>
 <tr><td><code>fn get()</code></td><td>Read a byte.</td></tr>
 <tr><td><code>fn put(data: u8)</code></td><td>Write a byte.</td></tr>
@@ -322,8 +325,8 @@ impl Console for Uart {
         self.port.disable_interrupt();
     }
 
-    fn acknowledge_recv_interrupt(&amp;mut self) {
-        // nothing to do
+    fn recv_interrupt_acknowledger(&amp;self) -&gt; Box&lt;dyn Fn() + Send + Sync&gt; {
+        Box::new(|| ()) // nothing to do
     }
 
     fn irq_id(&amp;self) -&gt; u16 {
@@ -362,15 +365,19 @@ and it implements the <code>Console</code> trait as follows.</p>
     }
 
     fn enable_recv_interrupt(&amp;mut self) {
-        registers::UART0_IMSC.setbits(IMSC_RXIM, self.base_addr);
+        registers::UART0_IMSC.setbits(IMSC_RXIM | IMSC_RTIM, self.base_addr);
     }
 
     fn disable_recv_interrupt(&amp;mut self) {
-        registers::UART0_IMSC.clrbits(IMSC_RXIM, self.base_addr);
+        registers::UART0_IMSC.clrbits(IMSC_RXIM | IMSC_RTIM, self.base_addr);
     }
 
-    fn acknowledge_recv_interrupt(&amp;mut self) {
-        registers::UART0_ICR.write(registers::ICR::RXIC, self.base_addr);
+    fn recv_interrupt_acknowledger(&amp;self) -&gt; Box&lt;dyn Fn() + Send + Sync&gt; {
+        use registers::ICR;
+        let base_addr = self.base_addr;
+
+        // `UART0_ICR` is write-1-to-clear, so no lock is needed.
+        Box::new(move || registers::UART0_ICR.write(ICR::RXIC | ICR::RTIC, base_addr))
     }
 
     fn irq_id(&amp;self) -&gt; u16 {
@@ -1604,21 +1611,27 @@ It is defined in <a href="https://github.com/tier4/awkernel/blob/main/awkernel_l
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>pub trait InterruptController: Sync + Send {
-    fn enable_irq(&amp;mut self, irq: u16);
-    fn disable_irq(&amp;mut self, irq: u16);
+    /// Enable the interrupt.
+    fn enable_irq(&amp;mut self, irq: u16) -&gt; Result&lt;(), &amp;'static str&gt;;
+
+    /// Disable the interrupt.
+    fn disable_irq(&amp;mut self, irq: u16) -&gt; Result&lt;(), &amp;'static str&gt;;
+
     fn pending_irqs(&amp;self) -&gt; Box&lt;dyn Iterator&lt;Item = u16&gt;&gt;;
 
     /// Send an inter-process interrupt to `target` CPU.
-    fn send_ipi(&amp;mut self, irq: u16, cpu_id: u32);
+    fn send_ipi(&amp;mut self, irq: u16, cpu_id: u32) -&gt; Result&lt;(), &amp;'static str&gt;;
 
     /// Send an inter-process interrupt to all CPUs.
-    fn send_ipi_broadcast(&amp;mut self, irq: u16);
+    fn send_ipi_broadcast(&amp;mut self, irq: u16) -&gt; Result&lt;(), &amp;'static str&gt;;
 
     /// Send an inter-process interrupt to all CPUs except the sender CPU.
-    fn send_ipi_broadcast_without_self(&amp;mut self, irq: u16);
+    fn send_ipi_broadcast_without_self(&amp;mut self, irq: u16) -&gt; Result&lt;(), &amp;'static str&gt;;
 
     /// Initialization for non-primary core.
-    fn init_non_primary(&amp;mut self) {}
+    fn init_non_primary(&amp;mut self) -&gt; Result&lt;(), &amp;'static str&gt; {
+        Ok(())
+    }
 
     /// End of interrupt.
     /// This will be used by only x86_64.
@@ -1647,6 +1660,13 @@ It is defined in <a href="https://github.com/tier4/awkernel/blob/main/awkernel_l
     }
 }
 <span class="boring">}</span></code></pre>
+<p>The methods of <code>InterruptController</code> are called with the lock of the interrupt controller held,
+so they must not use <code>log</code>.
+The buffered logger wakes its task, and waking a task can call <code>send_ipi</code>,
+which locks the interrupt controller again on the same CPU and deadlocks.
+Return an error instead, and the caller logs it after releasing the lock.
+The errors of <code>send_ipi*</code> must not be logged even after that if the caller may be called by the logger,
+because the logger calls <code>send_ipi</code> with its own lock held.</p>
 <p>Some related functions are defined in <a href="https://github.com/tier4/awkernel/blob/main/awkernel_lib/src/interrupt.rs">awkernel_lib/src/interrupt.rs</a> as follows.</p>
 <div class="table-wrapper">
 <table>
@@ -1658,9 +1678,9 @@ It is defined in <a href="https://github.com/tier4/awkernel/blob/main/awkernel_l
 <tr><td><code>fn get_handlers() -&gt; BTreeMap&lt;u16, Cow&lt;'static, str&gt;&gt;</code></td><td>Return the list of IRQs and their handlers.</td></tr>
 <tr><td><code>fn enable_irq(irq: u16)</code></td><td>Enable the interrupt.</td></tr>
 <tr><td><code>fn disable_irq(irq: u16)</code></td><td>Disable the interrupt.</td></tr>
-<tr><td><code>fn send_ipi(irq: u16, cpu_id: u32)</code></td><td>Send an inter-process interrupt to <code>cpu_id</code> CPU.</td></tr>
-<tr><td><code>fn send_ipi_broadcast(irq: u16)</code></td><td>Send an inter-process interrupt to all CPUs.</td></tr>
-<tr><td><code>fn send_ipi_broadcast_without_self(irq: u16)</code></td><td>Send an inter-process interrupt to all CPUs except the sender CPU.</td></tr>
+<tr><td><code>fn send_ipi(irq: u16, target: u32) -&gt; Result&lt;(), &amp;'static str&gt;</code></td><td>Send an inter-process interrupt to <code>target</code> CPU.</td></tr>
+<tr><td><code>fn send_ipi_broadcast(irq: u16) -&gt; Result&lt;(), &amp;'static str&gt;</code></td><td>Send an inter-process interrupt to all CPUs.</td></tr>
+<tr><td><code>fn send_ipi_broadcast_without_self(irq: u16) -&gt; Result&lt;(), &amp;'static str&gt;</code></td><td>Send an inter-process interrupt to all CPUs except the sender CPU.</td></tr>
 <tr><td><code>fn register_handler_pcie_msi&lt;F&gt;(...) -&gt; Result&lt;IRQ, &amp;'static str&gt;</code></td><td>Register a handler for PCIe MSI or MSI-X interrupt.</td></tr>
 <tr><td><code>fn handle_irq(irq: u16)</code></td><td>Handle the interrupt.</td></tr>
 <tr><td><code>fn handle_irqs()</code></td><td>Handle all pending interrupts.</td></tr>
@@ -1836,10 +1856,11 @@ machine software interrupts (<code>mie.MSIE</code>) so the core can receive IPIs
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>impl InterruptController for RiscvPlic {
-    fn enable_irq(&amp;mut self, irq: u16) {
+    fn enable_irq(&amp;mut self, irq: u16) -&gt; Result&lt;(), &amp;'static str&gt; {
         self.set_priority(irq, 1);
         let context = self.get_supervisor_context();
         self.enable_interrupt(context, irq);
+        Ok(())
     }
 
     fn pending_irqs(&amp;self) -&gt; Box&lt;dyn Iterator&lt;Item = u16&gt;&gt; {
@@ -2232,11 +2253,13 @@ The initialization order in <code>primary_hart</code> function is:</p>
 </span>pub enum SchedulerType {
     EDF(u64, CpuSet), // relative deadline and CPU affinity set
     LLFT(u64, CpuSet), // relative deadline and CPU affinity set
+    GEDF(u64), // relative deadline
     PrioritizedFIFO(u8),
     PrioritizedRR(u8),
     Panicked,
 }
 <span class="boring">}</span></code></pre>
+<p>Each variant except <code>Panicked</code> exists only if the scheduler is enabled (see <a href="#selecting-schedulers">Selecting Schedulers</a>).</p>
 <h2 id="sleepingtasks"><a class="header" href="#sleepingtasks">SleepingTasks</a></h2>
 <p><code>SleepingTasks</code> is a struct for managing sleeping tasks and defined in <a href="https://github.com/tier4/awkernel/blob/main/awkernel_async_lib/src/scheduler.rs">awkernel_async_lib/src/scheduler.rs</a> as follows.</p>
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
@@ -2262,16 +2285,71 @@ The initialization order in <code>primary_hart</code> function is:</p>
 <h2 id="scheduler-implementation"><a class="header" href="#scheduler-implementation">Scheduler Implementation</a></h2>
 <p>Some schedulers are implemented under the folder <a href="https://github.com/tier4/awkernel/tree/main/awkernel_async_lib/src/scheduler">awkernel_async_lib/src/scheduler</a>.</p>
 <pre><code class="language-shell">$ ls awkernel_async_lib/src/scheduler
-&gt; clustered.rs  llft.rs  edf.rs  panicked.rs  prioritized_fifo.rs  prioritized_rr.rs
+&gt; clustered.rs  edf.rs  gedf.rs  llft.rs  panicked.rs  prioritized_fifo.rs  prioritized_rr.rs
 </code></pre>
 <p>A scheduler can be implemented by implementing <code>Scheduler</code> Trait.
 Each scheduler must be registered in the following three locations.
 <code>fn get_next_task()</code>, <code>fn get_scheduler(sched_type: &amp;SchedulerType)</code> and <code>pub enum SchedulerType</code>.</p>
+<p>The schedulers are ordered by <code>PRIORITY_LIST</code>. A task of a scheduler with a higher priority always precedes and preempts a task of a scheduler with a lower priority. From the highest, the order is EDF, LLFT, GEDF, PrioritizedFIFO, PrioritizedRR, and Panicked.</p>
+<h3 id="selecting-schedulers"><a class="header" href="#selecting-schedulers">Selecting Schedulers</a></h3>
+<p>Each scheduler is compiled only if its cargo feature of <code>awkernel_async_lib</code> is enabled. The Panicked scheduler is always compiled.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>feature</th><th>scheduler</th></tr>
+</thead>
+<tbody>
+<tr><td><code>sched_edf</code></td><td>EDF</td></tr>
+<tr><td><code>sched_llft</code></td><td>LLFT</td></tr>
+<tr><td><code>sched_gedf</code></td><td>GEDF</td></tr>
+<tr><td><code>sched_prioritized_fifo</code></td><td>PrioritizedFIFO</td></tr>
+<tr><td><code>sched_prioritized_rr</code></td><td>PrioritizedRR</td></tr>
+<tr><td><code>sched_all</code> (default)</td><td>all of them</td></tr>
+</tbody>
+</table>
+</div>
+<p>All schedulers are enabled by default. To select some of them, set <code>SCHED</code> to their names without the prefix <code>sched_</code>.</p>
+<pre><code class="language-shell">$ make x86_64 RELEASE=1 SCHED="gedf prioritized_fifo"
+</code></pre>
+<p>With cargo, disable the default features of <code>awkernel_userland</code> and enable the features of the same names, for example <code>cargo check_x86 --no-default-features --features sched_gedf,sched_prioritized_fifo</code>.</p>
+<ul>
+<li>At least one scheduler must be enabled; otherwise, the build fails.</li>
+<li>A disabled scheduler has no variant in <code>SchedulerType</code>, so using it is a compile error. A crate that uses a scheduler must therefore enable its feature in its own <code>Cargo.toml</code>. Because cargo unifies features, enabling an application also enables the schedulers it uses, even if <code>SCHED</code> does not name them.</li>
+</ul>
+<h3 id="scheduler-of-the-main-task-and-the-services"><a class="header" href="#scheduler-of-the-main-task-and-the-services">Scheduler of the Main Task and the Services</a></h3>
+<p>The main task, which runs the userland, uses <code>SchedulerType::system_main()</code>, and the services, including the shell, use <code>SchedulerType::system_service()</code>. Both are PrioritizedFIFO by default. The priority of the main task is 31, the highest, because it only starts the applications and then finishes. The priority of the services is 16. The following variables change them at build time.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>make variable</th><th>environment variable</th><th>value</th><th>default</th></tr>
+</thead>
+<tbody>
+<tr><td><code>SYSTEM_SCHED</code></td><td><code>AWKERNEL_SYSTEM_SCHED</code></td><td><code>edf</code>, <code>llft</code>, <code>gedf</code>, <code>prioritized_fifo</code>, or <code>prioritized_rr</code></td><td><code>prioritized_fifo</code></td></tr>
+<tr><td><code>MAIN_PRIORITY</code></td><td><code>AWKERNEL_MAIN_PRIORITY</code></td><td>Priority of the main task, from 0 (lowest) to 31 (highest)</td><td>31</td></tr>
+<tr><td><code>SERVICE_PRIORITY</code></td><td><code>AWKERNEL_SERVICE_PRIORITY</code></td><td>Priority of the services and the shell, from 0 (lowest) to 31 (highest)</td><td>16</td></tr>
+</tbody>
+</table>
+</div>
+<pre><code class="language-shell">$ make x86_64 RELEASE=1 SCHED="gedf prioritized_rr" SYSTEM_SCHED=gedf SERVICE_PRIORITY=0
+</code></pre>
+<ul>
+<li>With the default <code>SYSTEM_SCHED</code>, a PrioritizedFIFO task of an application precedes the services if its priority is 17 or higher, and it waits for them if its priority is 15 or lower. A service yields while it has work to do, but a task of a lower priority does not run on that core until the work is done.</li>
+<li>EDF, LLFT, and GEDF have no fixed priority, so they get a relative deadline of <code>(32 - priority) * 100</code> ms.</li>
+<li>The priorities are compared only within the same scheduler. Between schedulers, the order described in <a href="#scheduler-implementation">Scheduler Implementation</a> decides.
+<ul>
+<li>If <code>SYSTEM_SCHED</code> is <code>edf</code>, <code>llft</code>, or <code>gedf</code>, the main task and the services precede every PrioritizedFIFO and PrioritizedRR task, even <code>PrioritizedFIFO(31)</code>. <code>SERVICE_PRIORITY</code> cannot put the services below them. Among the tasks of the same scheduler, the deadline decides, so a job of an application with an earlier deadline precedes the main task even if <code>MAIN_PRIORITY</code> is 31.</li>
+<li>If <code>SYSTEM_SCHED</code> is <code>prioritized_rr</code>, every PrioritizedFIFO task, even <code>PrioritizedFIFO(0)</code>, precedes the main task and the services, whatever <code>MAIN_PRIORITY</code> and <code>SERVICE_PRIORITY</code> are.</li>
+</ul>
+</li>
+<li><code>make</code> also enables the scheduler that <code>SYSTEM_SCHED</code> names. With cargo, enable its feature as well.</li>
+<li>The build of <code>awkernel_async_lib</code> fails if a value is invalid or the scheduler is not enabled. In particular, <code>SYSTEM_SCHED</code> is required if PrioritizedFIFO is disabled.</li>
+<li>EDF, LLFT, and GEDF do not work on 32-bit targets, because <code>PriorityInfo</code> has only 24 bits for the priority of a task there. <code>SYSTEM_SCHED</code> must be <code>prioritized_fifo</code> or <code>prioritized_rr</code>.</li>
+</ul>
 <h3 id="edf-scheduler"><a class="header" href="#edf-scheduler">EDF Scheduler</a></h3>
 <p>The Earliest Deadline First (EDF) scheduler is implemented in <a href="https://github.com/tier4/awkernel/blob/main/awkernel_async_lib/src/scheduler/edf.rs">edf.rs</a>. This scheduler restricts each task to a set of CPU cores (a cluster), specified as a <code>CpuSet</code> bitmask. A one-bit <code>CpuSet</code> pins a task to a single core (partitioned EDF), and <code>CpuSet::all()</code> lets it run on every worker core (global EDF).</p>
 <p>The scheduler holds a single affinity-aware priority queue, <a href="https://crates.io/crates/affinity_btree_queue"><code>AffinityBTreeQueue</code></a>, backed by an augmented B-tree. Each entry carries <code>(priority, affinity, task)</code>, where the priority is the pair <code>(absolute_deadline, wake_time)</code>; smaller values dequeue first, so tasks are ordered by earliest deadline with wake time as a tie-breaker. Every B-tree node stores the OR of the affinities in its subtree, which lets <code>pop_for_cpu(cpu)</code> find the earliest-deadline task runnable on <code>cpu</code> in logarithmic time while skipping subtrees with no eligible entry.</p>
 <p>EDF defines its ordering in <code>edf.rs</code> and uses the affinity queue and preemption implementation in <code>clustered.rs</code>. <code>SchedulerType::EDF(relative_deadline, cpu_set)</code> uses <code>uptime + relative_deadline</code> for standalone tasks and delegates DAG tasks to <code>calculate_and_update_dag_deadline()</code>.</p>
-<p>The scheduler uses that same deadline for the queue key and for <code>PriorityInfo</code>, which becomes <code>MAX_TASK_PRIORITY - absolute_deadline</code>, so an earlier deadline gives a higher priority. The scheduler always pushes a woken task into the queue with its <code>cpu_set</code> as the affinity mask, so every core of the set can take it. <code>request_preemption()</code> then handles preemption. If the task is already running, the scheduler does not preempt. Otherwise, the scheduler chooses the core running the lowest-priority task among the busy cores of the set, where a core with a preemption request that it has not handled yet counts as running a task of the requested priority. A core that has finished its task and holds such a request counts as busy too: it takes the requested task first when it chooses its next task, so a task of a higher priority woken in the meantime replaces the request instead of waiting for the requested task. If the new task has a higher priority than that, the scheduler records the request for the core and sends an IPI to it. The IPI only tells the core to examine the run queues again: its handler dequeues the task that made the request, or the task at the head of the queue for that core if the former has left the queue, if that task has a higher priority than the running task at that time, and otherwise leaves the queue untouched. Against another EDF task, a higher priority means an earlier deadline. An EDF task preempts a task of a lower-priority scheduler whatever its deadline.</p>
+<p>The scheduler uses that same deadline for the queue key and for <code>PriorityInfo</code>, which becomes <code>MAX_TASK_PRIORITY - absolute_deadline</code>, so an earlier deadline gives a higher priority. A deadline later than <code>MAX_TASK_PRIORITY</code> is clamped to it, as is the ordering key of LLFT. The scheduler always pushes a woken task into the queue with its <code>cpu_set</code> as the affinity mask, so every core of the set can take it. <code>request_preemption()</code> then handles preemption. If the task is already running, the scheduler does not preempt. Otherwise, the scheduler chooses the core running the lowest-priority task among the busy cores of the set, where a core with a preemption request that it has not handled yet counts as running a task of the requested priority. A core that has finished its task and holds such a request counts as busy too: it takes the requested task first when it chooses its next task, so a task of a higher priority woken in the meantime replaces the request instead of waiting for the requested task. If the new task has a higher priority than that, the scheduler records the request for the core and sends an IPI to it. The IPI only tells the core to examine the run queues again: its handler dequeues the task that made the request, or the task at the head of the queue for that core if the former has left the queue, if that task has a higher priority than the running task at that time, and otherwise leaves the queue untouched. Against another EDF task, a higher priority means an earlier deadline. An EDF task preempts a task of a lower-priority scheduler whatever its deadline.</p>
 <p>An idle core in the set does not stop the preemption request. A sleeping core runs a queued task only after the primary CPU wakes it, so the request is sent anyway. Whichever core is first takes the task: if the idle core takes it, the handler on the other core finds nothing to do, and no task is preempted. Otherwise the preemption can be unneeded, and the preempted task waits for the primary CPU to wake a sleeping core. If the set of the preempted task holds no idle core, the preempted task waits for its own core while the idle core stays idle.</p>
 <p>The request records the task that made it together with its key in the queue, and the core takes that task before the head of the queue. This matters because of the affinity. Suppose T1 (cores {1, 2}, the earlier deadline) requests preemption on core 1 and T2 (core {2}) requests it on core 2. If core 2 took T1, the head of the queue for it, T2 would wait for T1 while core 1 keeps running a task of a lower priority. With the recorded task, core 2 takes T2 and core 1 takes T1, whichever core handles its request first. An idle core that takes its next task by <code>get_next_task()</code> takes the recorded task first too. If the recorded task has already been taken by another core, the core takes the head of the queue.</p>
 <p>A core holds one request. When a task of a higher priority requests preemption on a core that already holds the request of another task, that task loses its request. Another core that it can use may run a task of a lower priority, so <code>request_preemption()</code> requests preemption for it again. This applies to a task of any scheduler: an EDF task requests preemption only on the cores of its set, so it can replace the request of a PrioritizedFIFO task although another core runs a task of a lower priority. The same is done when the handler finds that the recorded EDF task no longer has a higher priority than the running task.</p>
@@ -2295,6 +2373,10 @@ node is processing. Standalone tasks use wake time plus their configured relativ
 deadline for both ordering and the real deadline.</p>
 <p>A DAG wake without a released job or valid timing, or whose latest-finish key cannot be
 represented, falls back to its real deadline as the ordering key.</p>
+<h3 id="gedf-scheduler"><a class="header" href="#gedf-scheduler">GEDF Scheduler</a></h3>
+<p>The Global Earliest Deadline First (GEDF) scheduler is implemented in <a href="https://github.com/tier4/awkernel/blob/main/awkernel_async_lib/src/scheduler/gedf.rs">gedf.rs</a>. <code>SchedulerType::GEDF(relative_deadline)</code> orders tasks as <code>SchedulerType::EDF(relative_deadline, CpuSet::all())</code> does, and every worker core can run every task. GEDF is independent of the clustered schedulers: it has its own run queue without CPU affinity, and it can be enabled without EDF and LLFT. Its scheduler priority is lower than those of EDF and LLFT.</p>
+<p>The run queue is a <code>BinaryHeap&lt;GEDFTask&gt;</code> ordered by the absolute deadline, with the wake time as a tie-breaker. If the wake times are equal too, a sequence number keeps the order in which the tasks were pushed. The absolute deadline is <code>uptime + relative_deadline</code> for standalone tasks, and DAG tasks use <code>calculate_and_update_dag_deadline()</code>, as in EDF. A standalone task that has been preempted keeps its absolute deadline when it returns to the run queue, because it resumes the same job. The same deadline sets <code>PriorityInfo</code>, which becomes <code>MAX_TASK_PRIORITY - absolute_deadline</code>. An absolute deadline later than <code>MAX_TASK_PRIORITY</code> is clamped to it.</p>
+<p>A woken task is always pushed into the run queue, and <code>request_preemption()</code> then requests preemption among all cores, as in PrioritizedFIFO.</p>
 <h3 id="prioritizedfifo-scheduler"><a class="header" href="#prioritizedfifo-scheduler">PrioritizedFIFO Scheduler</a></h3>
 <p>The PrioritizedFIFO scheduler is implemented in <a href="https://github.com/tier4/awkernel/blob/main/awkernel_async_lib/src/scheduler/prioritized_fifo.rs">prioritized_fifo.rs</a>. This scheduler provides fixed-priority scheduling where tasks are executed in First-In-First-Out order within each priority level.</p>
 <p>The scheduler uses a <code>PriorityQueue&lt;PrioritizedFIFOTask&gt;</code> as its run queue. When a task is enqueued through <code>wake_task()</code>, the priority is extracted from <code>SchedulerType::PrioritizedFIFO(priority)</code> and used to insert the task into the priority queue. The get_next() method retrieves the task at the head of the highest-priority non-empty queue.</p>
