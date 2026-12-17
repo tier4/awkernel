@@ -1,13 +1,14 @@
 //! A scheduler for panicked tasks.
 //! Panicked tasks will be the lowest priority.
 
-use super::{Scheduler, SchedulerType, Task};
+use super::{ConditionalNext, Scheduler, SchedulerType, Task};
 use crate::{
     scheduler::get_priority,
-    task::{set_current_task, State},
+    task::{set_current_task, PriorityValue, State, NUM_TASK_IN_QUEUE},
 };
 use alloc::{collections::VecDeque, sync::Arc};
 use awkernel_lib::sync::mutex::{MCSNode, Mutex};
+use core::sync::atomic::Ordering;
 
 pub struct PanickedScheduler {
     data: Mutex<Option<PanickedData>>, // Run queue.
@@ -31,16 +32,19 @@ impl Scheduler for PanickedScheduler {
         let mut node = MCSNode::new();
         let mut data = self.data.lock(&mut node);
 
-        if let Some(data) = data.as_mut() {
-            data.queue.push_back(task);
-        } else {
-            let mut panicked_data = PanickedData::new();
-            panicked_data.queue.push_back(task);
-            *data = Some(panicked_data);
-        }
+        data.get_or_insert_with(PanickedData::new)
+            .queue
+            .push_back(task);
+        NUM_TASK_IN_QUEUE.fetch_add(1, Ordering::Relaxed);
+        drop(data);
+
+        // Every enqueue goes through this function, including the re-wakes
+        // that bypass `ArcWake::wake`, so notify the primary CPU here to
+        // wake an idle worker.
+        awkernel_lib::cpu::wake_cpu(0);
     }
 
-    fn get_next(&self, execution_ensured: bool) -> Option<Arc<Task>> {
+    fn get_next(&self) -> Option<Arc<Task>> {
         let mut node = MCSNode::new();
         let mut data = self.data.lock(&mut node);
 
@@ -54,6 +58,7 @@ impl Scheduler for PanickedScheduler {
 
         loop {
             let task = data.queue.pop_front()?;
+            NUM_TASK_IN_QUEUE.fetch_sub(1, Ordering::Relaxed);
 
             // Make the state of the task Running.
             {
@@ -64,17 +69,19 @@ impl Scheduler for PanickedScheduler {
                     continue;
                 }
 
-                if task_info.state == State::Preempted {
-                    task_info.need_preemption = false;
-                }
-                if execution_ensured {
-                    task_info.state = State::Running;
-                    set_current_task(awkernel_lib::cpu::cpu_id(), task.id);
-                }
+                task_info.state = State::Running;
+                set_current_task(awkernel_lib::cpu::cpu_id(), task.id);
             }
 
             return Some(task);
         }
+    }
+
+    fn get_next_if(&self, _pred: &dyn Fn(PriorityValue) -> bool) -> ConditionalNext {
+        // Panicked tasks have the lowest priority, but `Task::priority` still
+        // holds the priority a task had before it panicked, so `pred` cannot
+        // judge them. They are never taken ahead of a running task.
+        ConditionalNext::Empty
     }
 
     fn scheduler_name(&self) -> SchedulerType {

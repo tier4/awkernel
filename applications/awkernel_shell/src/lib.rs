@@ -9,36 +9,75 @@ use alloc::{
     vec::Vec,
 };
 use awkernel_async_lib::{
+    r#yield,
     scheduler::SchedulerType,
-    sleep,
     task::{self, TaskResult},
+    timeout,
 };
 use awkernel_lib::{console, sync::mutex::MCSNode, IS_STD};
 use blisp::{embedded, runtime::FFI};
-use core::time::Duration;
+use core::{future::poll_fn, task::Poll, time::Duration};
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 
 const SERVICE_NAME: &str = "[Awkernel] shell";
 
+/// Interval at which the shell polls the UART if no interrupt arrives.
+const POLLING_INTERVAL: Duration = Duration::from_millis(20);
+
 pub fn init() {
     let task_id = task::spawn(
         SERVICE_NAME.into(),
         console_handler(),
-        SchedulerType::PrioritizedFIFO(0),
+        SchedulerType::system_service(),
     );
 
-    if let Some(irq) = awkernel_lib::console::irq_id() {
-        if awkernel_lib::interrupt::register_handler(
-            irq,
-            "serial port (awkernel_shell)".into(),
-            Box::new(move |_irq| task::wake(task_id)),
-        )
-        .is_err()
-        {
-            log::warn!("Failed to initialize UART's interrupt handler.");
-        }
+    enable_recv_interrupt(task_id);
+}
+
+#[cfg(feature = "dvfs")]
+pub fn init_with_freq(freq: u64) {
+    let scheduler = SchedulerType::system_service();
+    let task_id = task::spawn_with_freq(SERVICE_NAME.into(), console_handler(), scheduler, freq);
+    enable_recv_interrupt(task_id);
+}
+
+/// Wake the shell, whose task ID is `task_id`, when the UART receives data.
+///
+/// The shell also polls the UART (see `read_byte`), so it works without the
+/// interrupt on the platforms where the interrupt is not available.
+fn enable_recv_interrupt(task_id: u32) {
+    let (Some(irq), Some(acknowledge)) =
+        (console::irq_id(), console::recv_interrupt_acknowledger())
+    else {
+        return;
+    };
+
+    if awkernel_lib::interrupt::register_handler(
+        irq,
+        "serial port (awkernel_shell)".into(),
+        Box::new(move |_irq| {
+            acknowledge();
+            task::wake(task_id);
+        }),
+    )
+    .is_err()
+    {
+        log::warn!("Failed to initialize UART's interrupt handler.");
+        return;
     }
+
+    console::enable_recv_interrupt();
+    awkernel_lib::interrupt::enable_irq(irq);
+}
+
+/// Read a byte from the UART, or return `None` if `POLLING_INTERVAL` elapses.
+///
+/// This does not register a waker, because the interrupt handler wakes the
+/// shell by its task ID.
+async fn read_byte() -> Option<u8> {
+    let read = poll_fn(|_| console::get().map_or(Poll::Pending, Poll::Ready));
+    timeout(POLLING_INTERVAL, read).await
 }
 
 async fn console_handler() -> TaskResult {
@@ -80,8 +119,16 @@ async fn console_handler() -> TaskResult {
     console::print("\r\nEnjoy!\r\n\r\n");
 
     console::print("> ");
+    let mut n: u8 = 0;
     loop {
-        if let Some(c) = console::get() {
+        if let Some(c) = read_byte().await {
+            // `read_byte()` does not wait while the UART has data, so yield
+            // periodically not to occupy the CPU during a long input.
+            n = n.wrapping_add(1);
+            if n & 0x0f == 0 {
+                r#yield().await;
+            }
+
             if c == 0x08 || c == 0x7F || c == 0x15 {
                 // backspace, delete
                 if !line.is_empty() {
@@ -125,8 +172,6 @@ async fn console_handler() -> TaskResult {
                 line.push(c);
             }
         }
-
-        sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -346,9 +391,15 @@ fn print_tasks() {
 
     console::print("Tasks:\r\n");
 
+    #[cfg(not(feature = "dvfs"))]
     let msg = format!(
         "{:>5}  {:<10} {:>14} {:>14} name\r\n",
         "ID", "State", "#Preemption", "Last Executed"
+    );
+    #[cfg(feature = "dvfs")]
+    let msg = format!(
+        "{:>5}  {:<10} {:<10} {:>14} {:>14} name\r\n",
+        "ID", "State", "Freq (MHz)", "#Preemption", "Last Executed"
     );
     console::print(&msg);
 
@@ -358,6 +409,7 @@ fn print_tasks() {
 
         let state = format!("{:?}", info.get_state());
 
+        #[cfg(not(feature = "dvfs"))]
         let msg = format!(
             "{:>5}{} {:<10} {:>14} {:>14} {}\r\n",
             t.id,
@@ -367,6 +419,24 @@ fn print_tasks() {
             info.get_last_executed().uptime().as_micros(),
             t.name,
         );
+
+        #[cfg(feature = "dvfs")]
+        let msg = {
+            let freq = info
+                .get_freq()
+                .map(|f| format!("{}", f / 1_000_000))
+                .unwrap_or("N/A".into());
+            format!(
+                "{:>5}{} {:<10} {:<10} {:>14} {:>14} {}\r\n",
+                t.id,
+                if info.panicked() { "*" } else { " " },
+                state,
+                freq,
+                info.get_num_preemption(),
+                info.get_last_executed().uptime().as_micros(),
+                t.name,
+            )
+        };
 
         console::print(&msg);
     }

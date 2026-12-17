@@ -155,9 +155,10 @@ fn wait_gicr_rwp(gicr_base: usize) {
     }
 }
 
+/// Affinity of this CPU in the format of `GICR_TYPER[63:32]`.
 fn cpu_identity() -> u64 {
     let (aff3, aff2, aff1, aff0) = current_affinity();
-    (aff3 as u64) << 56 | (aff2 as u64) << 48 | (aff1 as u64) << 40 | (aff0 as u64) << 32
+    (aff3 as u64) << 24 | (aff2 as u64) << 16 | (aff1 as u64) << 8 | (aff0 as u64)
 }
 
 impl GICv3 {
@@ -245,13 +246,15 @@ impl GICv3 {
             lpi_pend_table,
         };
 
-        gic.init_per_cpu();
+        if let Err(e) = gic.init_per_cpu() {
+            log::error!("{e}");
+        }
 
         gic
     }
 
     fn find_redist(&mut self) -> Option<usize> {
-        let cpu_id = cpu_identity() >> 32;
+        let cpu_id = cpu_identity();
 
         for i in 0..NUM_MAX_CPU {
             let base = self.gicr_base + i * 0x20000;
@@ -265,11 +268,19 @@ impl GICv3 {
         None
     }
 
-    fn init_per_cpu(&mut self) {
-        let Some(gicr_base) = self.find_redist() else {
-            log::error!("could not find GICR_BASE");
-            return;
-        };
+    /// Return the base address of the Redistributor of this CPU, which
+    /// `init_per_cpu()` has found.
+    fn redist_base(&self) -> Result<usize, &'static str> {
+        self.cpu_gicr
+            .get(&cpu_identity())
+            .copied()
+            .ok_or("GICv3: the Redistributor of this CPU is unknown.")
+    }
+
+    fn init_per_cpu(&mut self) -> Result<(), &'static str> {
+        let gicr_base = self
+            .find_redist()
+            .ok_or("GICv3: could not find GICR_BASE.")?;
 
         let sgi_base = gicr_base + SGI_OFFSET;
 
@@ -294,6 +305,8 @@ impl GICv3 {
         Self::init_eoi_mode_zero();
         Self::init_priority_mask();
         Self::enable_igrp();
+
+        Ok(())
     }
 
     /// On reset, a Redistributor treats the PE to which it is connected as sleeping.
@@ -327,66 +340,58 @@ impl GICv3 {
 }
 
 impl InterruptController for GICv3 {
-    fn enable_irq(&mut self, irq: u16) {
+    fn enable_irq(&mut self, irq: u16) -> Result<(), &'static str> {
         if irq < 1020 {
             let idx = irq >> 5;
             let mask = 1 << (irq & (NUM_INTS_PER_REG - 1)) as u32;
             let base = self.gicd_base + idx as usize * 4;
 
             if irq < 32 {
-                let id = cpu_identity();
-                if let Some(gicr_base) = self.cpu_gicr.get(&id) {
-                    let sgi_base = gicr_base + SGI_OFFSET;
-                    registers::GICR_ISENABLER0.write(mask, sgi_base);
-                    wait_gicr_rwp(*gicr_base);
-                }
+                let gicr_base = self.redist_base()?;
+                registers::GICR_ISENABLER0.write(mask, gicr_base + SGI_OFFSET);
+                wait_gicr_rwp(gicr_base);
             } else {
                 registers::GICD_ISENABLER.write(mask, base);
                 wait_gicd_rwp(self.gicd_base);
             }
 
-            let cpu_id = awkernel_lib::cpu::cpu_id();
-            log::info!("GICv3: IRQ #{irq} has been enabled on CPU#{cpu_id}.");
+            Ok(())
         } else {
-            log::warn!("GICv3: IRQ #{irq} is not supported.");
+            Err("GICv3: the IRQ is not supported.")
         }
     }
 
-    fn disable_irq(&mut self, irq: u16) {
+    fn disable_irq(&mut self, irq: u16) -> Result<(), &'static str> {
         if irq < 1020 {
             let idx = irq >> 5;
             let mask = 1 << (irq & (NUM_INTS_PER_REG - 1)) as u32;
             let base = self.gicd_base + idx as usize * 4;
 
             if irq < 32 {
-                let id = cpu_identity();
-                if let Some(gicr_base) = self.cpu_gicr.get(&id) {
-                    let sgi_base = gicr_base + SGI_OFFSET;
-                    registers::GICR_ICENABLER0.write(mask, sgi_base);
-                    wait_gicr_rwp(*gicr_base);
-                }
+                let gicr_base = self.redist_base()?;
+                registers::GICR_ICENABLER0.write(mask, gicr_base + SGI_OFFSET);
+                wait_gicr_rwp(gicr_base);
             } else {
                 registers::GICD_ICENABLER.write(mask, base);
                 wait_gicd_rwp(self.gicd_base);
             }
 
-            let cpu_id = awkernel_lib::cpu::cpu_id();
-            log::info!("GICv3: IRQ #{irq} has been disabled on CPU#{cpu_id}.");
+            Ok(())
         } else {
-            log::warn!("GICv3: IRQ #{irq} is not supported.");
+            Err("GICv3: the IRQ is not supported.")
         }
     }
 
-    fn init_non_primary(&mut self) {
-        self.init_per_cpu();
+    fn init_non_primary(&mut self) -> Result<(), &'static str> {
+        self.init_per_cpu()
     }
 
-    fn send_ipi(&mut self, irq: u16, cpu_id: u32) {
+    fn send_ipi(&mut self, irq: u16, cpu_id: u32) -> Result<(), &'static str> {
         const ICC_CTLR_RSS: u64 = 1 << 18;
         const GICD_TYPER_RSS: u32 = 1 << 26;
 
         let Some((aff0, aff1, aff2, aff3)) = get_affinity(cpu_id as usize) else {
-            return;
+            return Err("GICv3: the CPU ID is invalid.");
         };
 
         let (rs, target_list) = if (utils::icc_ctlr_el1::get() & ICC_CTLR_RSS) != 0
@@ -406,18 +411,22 @@ impl InterruptController for GICv3 {
             | (aff1 as u64) << 16
             | target_list;
 
-        unsafe { utils::icc_sgi1r_el1::set(reg) }
+        unsafe { utils::icc_sgi1r_el1::set(reg) };
+
+        Ok(())
     }
 
-    fn send_ipi_broadcast(&mut self, irq: u16) {
-        self.send_ipi_broadcast_without_self(irq);
+    fn send_ipi_broadcast(&mut self, irq: u16) -> Result<(), &'static str> {
+        self.send_ipi_broadcast_without_self(irq)?;
         let id = awkernel_lib::cpu::cpu_id();
-        self.send_ipi(irq, id as u32);
+        self.send_ipi(irq, id as u32)
     }
 
-    fn send_ipi_broadcast_without_self(&mut self, irq: u16) {
+    fn send_ipi_broadcast_without_self(&mut self, irq: u16) -> Result<(), &'static str> {
         const ICC_SGI1R_EL1_IRM: u64 = 1 << 40;
-        unsafe { utils::icc_sgi1r_el1::set(ICC_SGI1R_EL1_IRM | ((irq as u64) & 0x0f) << 24) }
+        unsafe { utils::icc_sgi1r_el1::set(ICC_SGI1R_EL1_IRM | ((irq as u64) & 0x0f) << 24) };
+
+        Ok(())
     }
 
     fn pending_irqs<'a>(&self) -> Box<dyn Iterator<Item = u16>> {

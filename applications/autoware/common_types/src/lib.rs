@@ -16,6 +16,10 @@
 
 extern crate alloc;
 
+pub mod centroid;
+pub mod geometry;
+pub mod point_cloud;
+pub mod point_field;
 pub mod transform;
 
 #[derive(Debug, Clone)]
@@ -24,4 +28,4 @@ pub struct Header {
     pub timestamp: u64,
 }
 
-pub use nalgebra::{Quaternion, UnitQuaternion, Vector3};
+pub use nalgebra::{Isometry3, Matrix4, Quaternion, SVector, UnitQuaternion, Vector3, Vector4};

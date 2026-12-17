@@ -6,6 +6,25 @@ else
 	OPT = --features debug
 endif
 
+# Schedulers to build, e.g. SCHED="gedf prioritized_fifo". All of them if unset.
+# See the `sched_*` features of awkernel_async_lib.
+ifneq ($(strip $(SCHED)),)
+	SCHED_OPT = --no-default-features $(addprefix --features sched_,$(SCHED) $(SYSTEM_SCHED))
+endif
+
+# Scheduler of the main task and the services, and their priorities (0 - 31),
+# e.g. SYSTEM_SCHED=gedf. The defaults are prioritized_fifo, MAIN_PRIORITY=31,
+# and SERVICE_PRIORITY=16. See SchedulerType::system_main().
+ifneq ($(strip $(SYSTEM_SCHED)),)
+export AWKERNEL_SYSTEM_SCHED = $(strip $(SYSTEM_SCHED))
+endif
+ifneq ($(strip $(MAIN_PRIORITY)),)
+export AWKERNEL_MAIN_PRIORITY = $(strip $(MAIN_PRIORITY))
+endif
+ifneq ($(strip $(SERVICE_PRIORITY)),)
+export AWKERNEL_SERVICE_PRIORITY = $(strip $(SERVICE_PRIORITY))
+endif
+
 ifeq ($(BSP),raspi3)
 	RUSTC_MISC_ARGS = -C target-cpu=cortex-a53
 	AARCH64_OPT = $(OPT) --features raspi
@@ -43,13 +62,13 @@ all: aarch64 x86_64 riscv32 riscv64 std
 check: check_aarch64 check_x86_64 check_std check_riscv32 check_riscv64
 
 clippy:
-	cargo +$(RUSTV) clippy_x86
-	cargo +$(RUSTV) clippy_raspi
-	cargo +$(RUSTV) clippy_raspi5
-	cargo +$(RUSTV) clippy_aarch64_virt
-	cargo +$(RUSTV) clippy_rv32
-	cargo +$(RUSTV) clippy_rv64
-	cargo +$(RUSTV) clippy_std
+	cargo +$(RUSTV) clippy_x86 $(SCHED_OPT)
+	cargo +$(RUSTV) clippy_raspi $(SCHED_OPT)
+	cargo +$(RUSTV) clippy_raspi5 $(SCHED_OPT)
+	cargo +$(RUSTV) clippy_aarch64_virt $(SCHED_OPT)
+	cargo +$(RUSTV) clippy_rv32 $(SCHED_OPT)
+	cargo +$(RUSTV) clippy_rv64 $(SCHED_OPT)
+	cargo +$(RUSTV) clippy_std $(SCHED_OPT)
 	cargo +$(RUSTV) clippy_rd_gen_to_dags
 
 udeps:
@@ -62,11 +81,19 @@ FORCE:
 # AArch64
 aarch64: kernel8.img
 
+# The kernel does not compile without a board, so check every board if BSP is
+# unset. raspi3 is not listed, because it has the same features as raspi4.
 check_aarch64: FORCE
-	cargo +$(RUSTV) check_aarch64 $(AARCH64_OPT)
+ifeq ($(BSP),)
+	$(MAKE) check_aarch64 BSP=aarch64_virt
+	$(MAKE) check_aarch64 BSP=raspi4
+	$(MAKE) check_aarch64 BSP=raspi5
+else
+	cargo +$(RUSTV) check_aarch64 $(AARCH64_OPT) $(SCHED_OPT)
+endif
 
 target/aarch64-kernel/$(BUILD)/awkernel: FORCE
-	RUSTFLAGS="$(RUSTC_MISC_ARGS)" cargo +$(RUSTV) aarch64 $(AARCH64_OPT)
+	RUSTFLAGS="$(RUSTC_MISC_ARGS)" cargo +$(RUSTV) aarch64 $(AARCH64_OPT) $(SCHED_OPT)
 	python3 scripts/embed_debug_info.py $@
 
 kernel8.img: target/aarch64-kernel/$(BUILD)/awkernel
@@ -115,10 +142,10 @@ gdb-aarch64-virt:
 x86_64: x86_64_uefi.img
 
 check_x86_64:
-	cargo +$(RUSTV) check_x86
+	cargo +$(RUSTV) check_x86 $(SCHED_OPT)
 
 kernel-x86_64.elf: FORCE
-	RUSTFLAGS="$(RUSTC_MISC_ARGS)" cargo +$(RUSTV) x86 $(OPT)
+	RUSTFLAGS="$(RUSTC_MISC_ARGS)" cargo +$(RUSTV) x86 $(OPT) $(SCHED_OPT)
 	python3 scripts/embed_debug_info.py $@
 
 x86_64_boot.img: kernel-x86_64.elf
@@ -187,22 +214,22 @@ gdb-x86_64:
 # riscv32
 
 riscv32:
-	cargo +$(RUSTV) rv32 $(OPT)
+	cargo +$(RUSTV) rv32 $(OPT) $(SCHED_OPT)
 
 check_riscv32: FORCE
-	cargo +$(RUSTV) check_rv32
+	cargo +$(RUSTV) check_rv32 $(SCHED_OPT)
 
 # riscv64
 
 riscv64:
 ifeq ($(RELEASE), 1)
-	cargo +$(RUSTV) rv64 --release
+	cargo +$(RUSTV) rv64 --release $(SCHED_OPT)
 else
-	cargo +$(RUSTV) rv64 --release
+	cargo +$(RUSTV) rv64 --release $(SCHED_OPT)
 endif
 
 check_riscv64: FORCE
-	cargo +$(RUSTV) check_rv64
+	cargo +$(RUSTV) check_rv64 $(SCHED_OPT)
 
 qemu-riscv64: target/riscv64gc-unknown-none-elf/release/awkernel
 	qemu-system-riscv64 -machine virt -bios none -kernel $< -m 1G -nographic -smp 4 -monitor telnet::5556,server,nowait
@@ -214,17 +241,17 @@ qemu-riscv32: target/riscv32imac-unknown-none-elf/$(BUILD)/awkernel
 # Linux / macOS
 
 std: FORCE
-	cargo +$(RUSTV) std $(OPT)
+	cargo +$(RUSTV) std $(OPT) $(SCHED_OPT)
 
 check_std: FORCE
-	cargo +$(RUSTV) check_std
+	cargo +$(RUSTV) check_std $(SCHED_OPT)
 
 run-std:
-	cargo +$(RUSTV) run --package userland --no-default-features --features std $(OPT)
+	cargo +$(RUSTV) run --package awkernel_userland --features std $(OPT) $(SCHED_OPT)
 
 # Docs
 docs: FORCE
-	mdbook build -d ../docs ./mdbook
+	mdbook build -d $(CURDIR)/docs ./mdbook
 
 # Test
 
