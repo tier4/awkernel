@@ -408,7 +408,7 @@ impl Dag {
         sched_type: SchedulerType,
         wcet: Option<Duration>,
     ) where
-        F: Fn(
+        F: FnMut(
                 <Args::Subscribers as MultipleReceiver>::Item,
             ) -> <Ret::Publishers as MultipleSender>::Item
             + Send
@@ -458,7 +458,7 @@ impl Dag {
         period: Duration,
         wcet: Option<Duration>,
     ) where
-        F: Fn() -> <Ret::Publishers as MultipleSender>::Item + Send + 'static,
+        F: FnMut() -> <Ret::Publishers as MultipleSender>::Item + Send + 'static,
         Ret: VectorToPublishers,
         Ret::Publishers: Send,
         <Ret::Publishers as MultipleSender>::Item: TupleSize,
@@ -505,13 +505,13 @@ impl Dag {
     pub async fn register_sink_reactor<F, Args>(
         &self,
         reactor_name: Cow<'static, str>,
-        f: F,
+        mut f: F,
         subscribe_topic_names: Vec<Cow<'static, str>>,
         sched_type: SchedulerType,
         relative_deadline: Duration,
         wcet: Option<Duration>,
     ) where
-        F: Fn(<Args::Subscribers as MultipleReceiver>::Item) + Send + 'static,
+        F: FnMut(<Args::Subscribers as MultipleReceiver>::Item) + Send + 'static,
         Args: VectorToSubscribers,
         Args::Subscribers: Send,
         <Args::Subscribers as MultipleReceiver>::Item: TupleSize,
@@ -1375,14 +1375,14 @@ async fn spawn_dag(dag: &Arc<Dag>) {
 
 async fn spawn_reactor<F, Args, Ret>(
     reactor_name: Cow<'static, str>,
-    f: F,
+    mut f: F,
     subscribe_topic_names: Vec<Cow<'static, str>>,
     publish_topic_names: Vec<Cow<'static, str>>,
     sched_type: SchedulerType,
     dag_info: DagInfo,
 ) -> u32
 where
-    F: Fn(
+    F: FnMut(
             <Args::Subscribers as MultipleReceiver>::Item,
         ) -> <Ret::Publishers as MultipleSender>::Item
         + Send
@@ -1450,7 +1450,7 @@ where
 
 async fn spawn_periodic_reactor<F, Ret>(
     reactor_name: Cow<'static, str>,
-    f: F,
+    mut f: F,
     publish_topic_names: Vec<Cow<'static, str>>,
     sched_type: SchedulerType,
     period: Duration,
@@ -1458,7 +1458,7 @@ async fn spawn_periodic_reactor<F, Ret>(
     dag_info: DagInfo,
 ) -> u32
 where
-    F: Fn() -> <Ret::Publishers as MultipleSender>::Item + Send + 'static,
+    F: FnMut() -> <Ret::Publishers as MultipleSender>::Item + Send + 'static,
     Ret: VectorToPublishers,
     Ret::Publishers: Send,
 {
@@ -1531,13 +1531,13 @@ where
 
 async fn spawn_sink_reactor<F, Args>(
     reactor_name: Cow<'static, str>,
-    f: F,
+    mut f: F,
     subscribe_topic_names: Vec<Cow<'static, str>>,
     sched_type: SchedulerType,
     dag_info: DagInfo,
 ) -> u32
 where
-    F: Fn(<Args::Subscribers as MultipleReceiver>::Item) + Send + 'static,
+    F: FnMut(<Args::Subscribers as MultipleReceiver>::Item) + Send + 'static,
     Args: VectorToSubscribers,
     Args::Subscribers: Send,
 {
@@ -2467,5 +2467,205 @@ mod tests {
             .collect();
         assert_eq!(deadline_warnings.len(), 1);
         assert!(deadline_warnings[0].contains("deadline change"));
+    }
+
+    #[cfg(feature = "std")]
+    fn cleanup_spawned_dag(dag: &Dag) {
+        let task_ids: Vec<u32> = {
+            let mut node = MCSNode::new();
+            let graph = dag.graph.lock(&mut node);
+            graph
+                .node_references()
+                .map(|(_, info)| info.task_id)
+                .filter(|&id| id != 0)
+                .collect()
+        };
+        for task_id in task_ids {
+            crate::task::terminate_task_for_test(task_id);
+        }
+        while crate::task::poll_next_runnable_task() {}
+        remove_dag(dag.id);
+    }
+
+    #[cfg(feature = "std")]
+    static DAG_EXECUTION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(feature = "std")]
+    fn init_std_clock() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            awkernel_lib::arch::std_common::init();
+        });
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn fnmut_callbacks_preserve_mutable_state_across_dag_jobs() {
+        use futures::FutureExt;
+
+        init_std_clock();
+        let _guard = DAG_EXECUTION_TEST_LOCK.lock().unwrap();
+        let dag = create_dag();
+        let source_topic: Cow<'static, str> =
+            alloc::format!("fnmut_state_{}_source", dag.id).into();
+        let sink_topic: Cow<'static, str> = alloc::format!("fnmut_state_{}_sink", dag.id).into();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observed_sink = observed.clone();
+
+        let mut source_counter = 0u32;
+        let mut middle_accumulator = 0u32;
+        let mut sink_counter = 0u32;
+
+        async {
+            dag.register_periodic_reactor::<_, (u32,)>(
+                "fnmut_source".into(),
+                move || {
+                    source_counter += 1;
+                    (source_counter,)
+                },
+                alloc::vec![source_topic.clone()],
+                SchedulerType::PrioritizedFIFO(0),
+                Duration::from_micros(1),
+                None,
+            )
+            .await;
+            dag.register_reactor::<_, (u32,), (u32,)>(
+                "fnmut_middle".into(),
+                move |(value,)| {
+                    middle_accumulator += value;
+                    (middle_accumulator,)
+                },
+                alloc::vec![source_topic],
+                alloc::vec![sink_topic.clone()],
+                SchedulerType::PrioritizedFIFO(0),
+                None,
+            )
+            .await;
+            dag.register_sink_reactor::<_, (u32,)>(
+                "fnmut_sink".into(),
+                move |(value,)| {
+                    sink_counter += 1;
+                    let mut node = MCSNode::new();
+                    observed_sink.lock(&mut node).push((sink_counter, value));
+                },
+                alloc::vec![sink_topic],
+                SchedulerType::PrioritizedFIFO(0),
+                Duration::from_millis(100),
+                None,
+            )
+            .await;
+
+            finish_create_dags(core::slice::from_ref(&dag))
+                .await
+                .unwrap();
+        }
+        .now_or_never()
+        .expect("DAG setup must complete immediately");
+
+        let mut polls = 0usize;
+        while {
+            let mut node = MCSNode::new();
+            observed.lock(&mut node).len() < 3
+        } {
+            if polls >= 200 {
+                let mut node = MCSNode::new();
+                let current = observed.lock(&mut node).clone();
+                cleanup_spawned_dag(&dag);
+                panic!("timed out waiting for DAG jobs to complete; observed={current:?}");
+            }
+            crate::scheduler::wake_task();
+            while crate::task::poll_next_runnable_task() {}
+            awkernel_lib::delay::wait_microsec(10);
+            polls += 1;
+        }
+
+        cleanup_spawned_dag(&dag);
+
+        let mut node = MCSNode::new();
+        let results = observed.lock(&mut node);
+        assert!(results.len() >= 3);
+        assert_eq!(&results[..3], &[(1, 1), (2, 3), (3, 6)]);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn fn_callbacks_continue_to_compile_and_run() {
+        use futures::FutureExt;
+
+        fn source_fn() -> (u32,) {
+            (7,)
+        }
+
+        fn middle_fn((value,): (u32,)) -> (u32,) {
+            (value * 2,)
+        }
+
+        init_std_clock();
+        let _guard = DAG_EXECUTION_TEST_LOCK.lock().unwrap();
+        let dag = create_dag();
+        let source_topic: Cow<'static, str> = alloc::format!("fn_compat_{}_source", dag.id).into();
+        let sink_topic: Cow<'static, str> = alloc::format!("fn_compat_{}_sink", dag.id).into();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let observed_sink = observed.clone();
+        let sink_fn: fn((u32,)) = |_| {};
+
+        async {
+            dag.register_periodic_reactor::<_, (u32,)>(
+                "fn_source".into(),
+                source_fn,
+                alloc::vec![source_topic.clone()],
+                SchedulerType::PrioritizedFIFO(0),
+                Duration::from_micros(1),
+                None,
+            )
+            .await;
+            dag.register_reactor::<_, (u32,), (u32,)>(
+                "fn_middle".into(),
+                middle_fn,
+                alloc::vec![source_topic],
+                alloc::vec![sink_topic.clone()],
+                SchedulerType::PrioritizedFIFO(0),
+                None,
+            )
+            .await;
+            dag.register_sink_reactor::<_, (u32,)>(
+                "fn_sink".into(),
+                move |(value,)| {
+                    sink_fn((value,));
+                    let mut node = MCSNode::new();
+                    observed_sink.lock(&mut node).push(value);
+                },
+                alloc::vec![sink_topic],
+                SchedulerType::PrioritizedFIFO(0),
+                Duration::from_millis(100),
+                None,
+            )
+            .await;
+
+            finish_create_dags(core::slice::from_ref(&dag))
+                .await
+                .unwrap();
+        }
+        .now_or_never()
+        .expect("DAG setup must complete immediately");
+
+        let mut polls = 0usize;
+        while {
+            let mut node = MCSNode::new();
+            observed.lock(&mut node).is_empty()
+        } {
+            assert!(polls < 10_000, "timed out waiting for Fn DAG job");
+            crate::scheduler::wake_task();
+            while crate::task::poll_next_runnable_task() {}
+            awkernel_lib::delay::wait_microsec(10);
+            polls += 1;
+        }
+
+        cleanup_spawned_dag(&dag);
+
+        let mut node = MCSNode::new();
+        let results = observed.lock(&mut node);
+        assert!(!results.is_empty());
+        assert_eq!(results[0], 14);
     }
 }

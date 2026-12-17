@@ -1750,3 +1750,91 @@ pub fn wake_workers() {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) fn poll_next_runnable_task() -> bool {
+    let Some(task) = get_next_task() else {
+        return false;
+    };
+
+    let cpu_id = awkernel_lib::cpu::cpu_id();
+    let w = waker_ref(&task);
+    let mut ctx = Context::from_waker(&w);
+
+    let result = {
+        let mut node = MCSNode::new();
+        let Some(mut guard) = task.future.try_lock(&mut node) else {
+            RUNNING[cpu_id].store(0, Ordering::Relaxed);
+            task.wake();
+            return true;
+        };
+
+        if guard.is_terminated() {
+            RUNNING[cpu_id].store(0, Ordering::Relaxed);
+            return true;
+        }
+
+        {
+            let mut node = MCSNode::new();
+            let info = task.info.lock(&mut node);
+            if matches!(info.state, State::Terminated | State::Panicked) {
+                RUNNING[cpu_id].store(0, Ordering::Relaxed);
+                return true;
+            }
+        }
+
+        guard.poll_unpin(&mut ctx)
+    };
+
+    let running_id = RUNNING[cpu_id].swap(0, Ordering::Relaxed);
+    assert_eq!(running_id, task.id);
+
+    let mut node = MCSNode::new();
+    let mut info = task.info.lock(&mut node);
+    match result {
+        Poll::Pending => {
+            if !matches!(info.state, State::Terminated | State::Panicked) {
+                info.state = State::Waiting;
+                if info.need_sched {
+                    info.need_sched = false;
+                    drop(info);
+                    task.clone().wake();
+                }
+            }
+        }
+        Poll::Ready(_) => {
+            info.state = State::Terminated;
+            drop(info);
+            let mut node = MCSNode::new();
+            let mut tasks = TASKS.lock(&mut node);
+            tasks.remove(task.id);
+        }
+    }
+
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn terminate_task_for_test(task_id: u32) {
+    let task = {
+        let mut node = MCSNode::new();
+        let mut tasks = TASKS.lock(&mut node);
+        let task = tasks.id_to_task.get(&task_id).cloned();
+        tasks.remove(task_id);
+        task
+    };
+
+    if let Some(task) = task {
+        {
+            let mut node = MCSNode::new();
+            let mut info = task.info.lock(&mut node);
+            info.state = State::Terminated;
+            info.need_sched = false;
+        }
+        // Drop the reactor future immediately so any pending `Sleep` cancels cleanly
+        // outside the sleep handler callback.
+        let mut node = MCSNode::new();
+        let mut future = task.future.lock(&mut node);
+        *future = futures::future::ready(Ok(())).boxed().fuse();
+    }
+}
