@@ -1,5 +1,5 @@
 use crate::{Header, Isometry3, Quaternion, UnitQuaternion, Vector3, Vector4};
-use alloc::{format, string::String};
+use alloc::{collections::BTreeMap, string::String};
 
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -152,20 +152,29 @@ pub trait TransformListener {
     ) -> Option<Transform>;
 }
 
+/// Transforms registered by frame pair, for tests and fixed mounts.
+///
+/// `get_latest_transform(from_frame, to_frame)` returns the transform registered with
+/// `add_transform(from_frame, to_frame, ..)`, whatever the timestamp. Lookups borrow the frame
+/// names and do not allocate; only [`MockTransformListener::add_transform`] does.
 pub struct MockTransformListener {
-    transforms: alloc::collections::BTreeMap<String, Transform>,
+    /// `from_frame` → `to_frame` → transform.
+    transforms: BTreeMap<String, BTreeMap<String, Transform>>,
 }
 
 impl MockTransformListener {
     pub fn new() -> Self {
         Self {
-            transforms: alloc::collections::BTreeMap::new(),
+            transforms: BTreeMap::new(),
         }
     }
 
+    /// Registers the transform for `from_frame` → `to_frame`, replacing any earlier one.
     pub fn add_transform(&mut self, from_frame: &str, to_frame: &str, transform: Transform) {
-        let key = format!("{}_to_{}", from_frame, to_frame);
-        self.transforms.insert(key, transform);
+        self.transforms
+            .entry(String::from(from_frame))
+            .or_default()
+            .insert(String::from(to_frame), transform);
     }
 }
 
@@ -177,8 +186,7 @@ impl Default for MockTransformListener {
 
 impl TransformListener for MockTransformListener {
     fn get_latest_transform(&self, from_frame: &str, to_frame: &str) -> Option<Transform> {
-        let key = format!("{}_to_{}", from_frame, to_frame);
-        self.transforms.get(&key).cloned()
+        self.transforms.get(from_frame)?.get(to_frame).cloned()
     }
 
     fn get_transform_at_time(
@@ -459,5 +467,66 @@ mod tests {
         for (actual, expected) in matrix.iter().zip(expected_matrix.iter()) {
             assert_almost_eq(*actual, *expected);
         }
+    }
+
+    fn translation_x(transform: &Transform) -> f64 {
+        transform.translate(&Vector3::zeros()).x
+    }
+
+    fn shifted(x: f64) -> Transform {
+        Transform::try_new(Vector3::new(x, 0.0, 0.0), Quaternion::identity()).unwrap()
+    }
+
+    // With one concatenated "{from}_to_{to}" key, both pairs below were the key "a_to_b_to_c".
+    #[test]
+    fn mock_listener_keeps_frame_pairs_containing_to_apart() {
+        let mut listener = MockTransformListener::new();
+        listener.add_transform("a_to_b", "c", shifted(1.0));
+        listener.add_transform("a", "b_to_c", shifted(2.0));
+
+        let first = listener.get_latest_transform("a_to_b", "c").unwrap();
+        let second = listener.get_latest_transform("a", "b_to_c").unwrap();
+        assert_almost_eq(translation_x(&first), 1.0);
+        assert_almost_eq(translation_x(&second), 2.0);
+    }
+
+    #[test]
+    fn mock_listener_replaces_an_existing_pair() {
+        let mut listener = MockTransformListener::new();
+        listener.add_transform("imu_link", "base_link", shifted(1.0));
+        listener.add_transform("imu_link", "base_link", shifted(2.0));
+
+        let transform = listener
+            .get_latest_transform("imu_link", "base_link")
+            .unwrap();
+        assert_almost_eq(translation_x(&transform), 2.0);
+    }
+
+    #[test]
+    fn mock_listener_is_directional_and_misses_unknown_pairs() {
+        let mut listener = MockTransformListener::new();
+        listener.add_transform("imu_link", "base_link", shifted(1.0));
+
+        assert!(listener
+            .get_latest_transform("base_link", "imu_link")
+            .is_none());
+        assert!(listener.get_latest_transform("imu_link", "map").is_none());
+        assert!(listener.get_latest_transform("map", "base_link").is_none());
+    }
+
+    #[test]
+    fn mock_listener_ignores_the_timestamp() {
+        let mut listener = MockTransformListener::new();
+        listener.add_transform("imu_link", "base_link", shifted(1.0));
+
+        for timestamp in [0, 1, u64::MAX] {
+            let transform = listener
+                .get_transform_at_time("imu_link", "base_link", timestamp)
+                .unwrap();
+            assert_almost_eq(translation_x(&transform), 1.0);
+        }
+        assert!(listener
+            .get_transform_at_time("base_link", "imu_link", 0)
+            .is_none());
     }
 }
