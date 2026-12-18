@@ -1,7 +1,6 @@
 //! Sensor CSVs embedded at build time (see `build.rs`) and replayed by the source nodes.
 
 use alloc::{vec, vec::Vec};
-use core::sync::atomic::{AtomicUsize, Ordering};
 use csv_core::{ReadRecordResult, Reader};
 use imu_driver::ImuCsvRow;
 use vehicle_velocity_converter::VelocityCsvRow;
@@ -12,7 +11,7 @@ include!(concat!(env!("OUT_DIR"), "/csv_data.rs"));
 pub struct CsvReplay<T> {
     name: &'static str,
     rows: Vec<T>,
-    next: AtomicUsize,
+    next: usize,
 }
 
 impl<T: Clone> CsvReplay<T> {
@@ -20,17 +19,18 @@ impl<T: Clone> CsvReplay<T> {
         Self {
             name,
             rows,
-            next: AtomicUsize::new(0),
+            next: 0,
         }
     }
 
     /// The next row, or `None` when the CSV is empty.
-    pub fn next_row(&self) -> Option<T> {
+    pub fn next_row(&mut self) -> Option<T> {
         let len = self.rows.len();
         if len == 0 {
             return None;
         }
-        let index = self.next.fetch_add(1, Ordering::Relaxed) % len;
+        let index = self.next;
+        self.next = (self.next + 1) % len;
         if index == len - 1 {
             log::info!("{}: end of CSV, replaying from the first row", self.name);
         }

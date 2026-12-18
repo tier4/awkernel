@@ -26,11 +26,9 @@ use alloc::{borrow::Cow, vec};
 use awkernel_async_lib::dag::{create_dag, finish_create_dags};
 use awkernel_async_lib::scheduler::SchedulerType;
 use awkernel_lib::cpu::CpuSet;
-use awkernel_lib::sync::mutex::{MCSNode, Mutex};
 use common_types::transform::{Transform, TransformListener};
 use common_types::{Header, Vector3};
 use core::slice;
-use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use ekf_localizer::{
     apply_twist_observability_gate, EKFModule, EKFOdometry, EKFParameters, Point3D, Pose,
@@ -87,7 +85,7 @@ pub async fn run() {
     )
     .await;
 
-    let imu_csv = csv_input::imu_replay();
+    let mut imu_csv = csv_input::imu_replay();
     dag.register_reactor::<_, (i32,), (ImuMsg,)>(
         "imu_driver".into(),
         move |(_,): (i32,)| -> (ImuMsg,) {
@@ -105,7 +103,7 @@ pub async fn run() {
     )
     .await;
 
-    let velocity_csv = csv_input::velocity_replay();
+    let mut velocity_csv = csv_input::velocity_replay();
     let converter = VehicleVelocityConverter::default();
     dag.register_reactor::<_, (i32,), (TwistWithCovarianceStamped,)>(
         "vehicle_velocity_converter".into(),
@@ -140,8 +138,7 @@ pub async fn run() {
     .await;
 
     match GyroOdometerCore::new(GyroOdometerConfig::default(), StaticTransform::imu_mount()) {
-        Ok(core) => {
-            let core = Mutex::new(core);
+        Ok(mut core) => {
             dag.register_reactor::<_, (ImuWithCovariance, TwistWithCovarianceStamped), (
                 Option<TwistWithCovarianceStamped>,
             )>(
@@ -149,8 +146,6 @@ pub async fn run() {
                 move |(imu, vehicle_twist): (ImuWithCovariance, TwistWithCovarianceStamped)|
                       -> (Option<TwistWithCovarianceStamped>,) {
                     let now = uptime_ns();
-                    let mut node = MCSNode::new();
-                    let mut core = core.lock(&mut node);
                     // Each call is one callback of the reference node. The vehicle twist
                     // is given first because the IMU goes through one more node. As in the
                     // reference, the twist callback fuses what is queued at that moment: the
@@ -184,13 +179,14 @@ pub async fn run() {
     }
 
     // Stand-in for NDT (#755): the initial pose once, nothing after that.
-    let initial_pose_sent = AtomicBool::new(false);
+    let mut initial_pose_sent = false;
     dag.register_reactor::<_, (i32,), (Option<PoseWithCovarianceStamped>,)>(
         "pose_dummy_generator".into(),
         move |(_,): (i32,)| -> (Option<PoseWithCovarianceStamped>,) {
-            if initial_pose_sent.swap(true, Ordering::Relaxed) {
+            if initial_pose_sent {
                 return (None,);
             }
+            initial_pose_sent = true;
             (Some(dummy_initial_pose(uptime_ns())),)
         },
         vec![Cow::from("start_pose")],
@@ -200,7 +196,7 @@ pub async fn run() {
     )
     .await;
 
-    let ekf = Mutex::new(EkfNode::new());
+    let mut ekf = EkfNode::new();
     dag.register_reactor::<_, (
         Option<PoseWithCovarianceStamped>,
         Option<TwistWithCovarianceStamped>,
@@ -210,11 +206,7 @@ pub async fn run() {
             Option<PoseWithCovarianceStamped>,
             Option<TwistWithCovarianceStamped>,
         )|
-              -> (Option<EKFOdometry>,) {
-            let mut node = MCSNode::new();
-            let mut ekf = ekf.lock(&mut node);
-            (ekf.step(pose, twist, uptime_ns()),)
-        },
+              -> (Option<EKFOdometry>,) { (ekf.step(pose, twist, uptime_ns()),) },
         vec![Cow::from("dummy_pose"), Cow::from("twist_with_covariance")],
         vec![Cow::from("ekf_odometry")],
         sched(),
