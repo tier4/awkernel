@@ -75,11 +75,14 @@ There are several functions regarding the scheduler in [awkernel_async_lib/src/s
 pub enum SchedulerType {
     EDF(u64, CpuSet), // relative deadline and CPU affinity set
     LLFT(u64, CpuSet), // relative deadline and CPU affinity set
+    GEDF(u64), // relative deadline
     PrioritizedFIFO(u8),
     PrioritizedRR(u8),
     Panicked,
 }
 ```
+
+Each variant except `Panicked` exists only if the scheduler is enabled (see [Selecting Schedulers](#selecting-schedulers)).
 
 ## SleepingTasks
 
@@ -106,12 +109,60 @@ Some schedulers are implemented under the folder [awkernel_async_lib/src/schedul
 
 ```shell
 $ ls awkernel_async_lib/src/scheduler
-> clustered.rs  llft.rs  edf.rs  panicked.rs  prioritized_fifo.rs  prioritized_rr.rs
+> clustered.rs  edf.rs  gedf.rs  llft.rs  panicked.rs  prioritized_fifo.rs  prioritized_rr.rs
 ```
 
 A scheduler can be implemented by implementing `Scheduler` Trait.
 Each scheduler must be registered in the following three locations.
 `fn get_next_task()`, `fn get_scheduler(sched_type: &SchedulerType)` and `pub enum SchedulerType`.
+
+The schedulers are ordered by `PRIORITY_LIST`. A task of a scheduler with a higher priority always precedes and preempts a task of a scheduler with a lower priority. From the highest, the order is EDF, LLFT, GEDF, PrioritizedFIFO, PrioritizedRR, and Panicked.
+
+### Selecting Schedulers
+
+Each scheduler is compiled only if its cargo feature of `awkernel_async_lib` is enabled. The Panicked scheduler is always compiled.
+
+| feature                  | scheduler       |
+| ------------------------ | --------------- |
+| `sched_edf`              | EDF             |
+| `sched_llft`             | LLFT            |
+| `sched_gedf`             | GEDF            |
+| `sched_prioritized_fifo` | PrioritizedFIFO |
+| `sched_prioritized_rr`   | PrioritizedRR   |
+| `sched_all` (default)    | all of them     |
+
+All schedulers are enabled by default. To select some of them, set `SCHED` to their names without the prefix `sched_`.
+
+```shell
+$ make x86_64 RELEASE=1 SCHED="gedf prioritized_fifo"
+```
+
+With cargo, disable the default features of `awkernel_userland` and enable the features of the same names, for example `cargo check_x86 --no-default-features --features sched_gedf,sched_prioritized_fifo`.
+
+- At least one scheduler must be enabled; otherwise, the build fails.
+- A disabled scheduler has no variant in `SchedulerType`, so using it is a compile error. A crate that uses a scheduler must therefore enable its feature in its own `Cargo.toml`. Because cargo unifies features, enabling an application also enables the schedulers it uses, even if `SCHED` does not name them.
+### Scheduler of the Main Task and the Services
+
+The main task, which runs the userland, uses `SchedulerType::system_main()`, and the services, including the shell, use `SchedulerType::system_service()`. Both are PrioritizedFIFO by default. The priority of the main task is 31, the highest, because it only starts the applications and then finishes. The priority of the services is 16. The following variables change them at build time.
+
+| make variable      | environment variable        | value                                                                      | default            |
+| ------------------ | --------------------------- | -------------------------------------------------------------------------- | ------------------ |
+| `SYSTEM_SCHED`     | `AWKERNEL_SYSTEM_SCHED`     | `edf`, `llft`, `gedf`, `prioritized_fifo`, or `prioritized_rr`             | `prioritized_fifo` |
+| `MAIN_PRIORITY`    | `AWKERNEL_MAIN_PRIORITY`    | Priority of the main task, from 0 (lowest) to 31 (highest)                 | 31                 |
+| `SERVICE_PRIORITY` | `AWKERNEL_SERVICE_PRIORITY` | Priority of the services and the shell, from 0 (lowest) to 31 (highest)    | 16                 |
+
+```shell
+$ make x86_64 RELEASE=1 SCHED="gedf prioritized_rr" SYSTEM_SCHED=gedf SERVICE_PRIORITY=0
+```
+
+- With the default `SYSTEM_SCHED`, a PrioritizedFIFO task of an application precedes the services if its priority is 17 or higher, and it waits for them if its priority is 15 or lower. A service yields while it has work to do, but a task of a lower priority does not run on that core until the work is done.
+- EDF, LLFT, and GEDF have no fixed priority, so they get a relative deadline of `(32 - priority) * 100` ms.
+- The priorities are compared only within the same scheduler. Between schedulers, the order described in [Scheduler Implementation](#scheduler-implementation) decides.
+  - If `SYSTEM_SCHED` is `edf`, `llft`, or `gedf`, the main task and the services precede every PrioritizedFIFO and PrioritizedRR task, even `PrioritizedFIFO(31)`. `SERVICE_PRIORITY` cannot put the services below them. Among the tasks of the same scheduler, the deadline decides, so a job of an application with an earlier deadline precedes the main task even if `MAIN_PRIORITY` is 31.
+  - If `SYSTEM_SCHED` is `prioritized_rr`, every PrioritizedFIFO task, even `PrioritizedFIFO(0)`, precedes the main task and the services, whatever `MAIN_PRIORITY` and `SERVICE_PRIORITY` are.
+- `make` also enables the scheduler that `SYSTEM_SCHED` names. With cargo, enable its feature as well.
+- The build of `awkernel_async_lib` fails if a value is invalid or the scheduler is not enabled. In particular, `SYSTEM_SCHED` is required if PrioritizedFIFO is disabled.
+- EDF, LLFT, and GEDF do not work on 32-bit targets, because `PriorityInfo` has only 24 bits for the priority of a task there. `SYSTEM_SCHED` must be `prioritized_fifo` or `prioritized_rr`.
 
 ### EDF Scheduler
 
@@ -121,7 +172,7 @@ The scheduler holds a single affinity-aware priority queue, [`AffinityBTreeQueue
 
 EDF defines its ordering in `edf.rs` and uses the affinity queue and preemption implementation in `clustered.rs`. `SchedulerType::EDF(relative_deadline, cpu_set)` uses `uptime + relative_deadline` for standalone tasks and delegates DAG tasks to `calculate_and_update_dag_deadline()`.
 
-The scheduler uses that same deadline for the queue key and for `PriorityInfo`, which becomes `MAX_TASK_PRIORITY - absolute_deadline`, so an earlier deadline gives a higher priority. The scheduler always pushes a woken task into the queue with its `cpu_set` as the affinity mask, so every core of the set can take it. `request_preemption()` then handles preemption. If the task is already running, the scheduler does not preempt. Otherwise, the scheduler chooses the core running the lowest-priority task among the busy cores of the set, where a core with a preemption request that it has not handled yet counts as running a task of the requested priority. A core that has finished its task and holds such a request counts as busy too: it takes the requested task first when it chooses its next task, so a task of a higher priority woken in the meantime replaces the request instead of waiting for the requested task. If the new task has a higher priority than that, the scheduler records the request for the core and sends an IPI to it. The IPI only tells the core to examine the run queues again: its handler dequeues the task that made the request, or the task at the head of the queue for that core if the former has left the queue, if that task has a higher priority than the running task at that time, and otherwise leaves the queue untouched. Against another EDF task, a higher priority means an earlier deadline. An EDF task preempts a task of a lower-priority scheduler whatever its deadline.
+The scheduler uses that same deadline for the queue key and for `PriorityInfo`, which becomes `MAX_TASK_PRIORITY - absolute_deadline`, so an earlier deadline gives a higher priority. A deadline later than `MAX_TASK_PRIORITY` is clamped to it, as is the ordering key of LLFT. The scheduler always pushes a woken task into the queue with its `cpu_set` as the affinity mask, so every core of the set can take it. `request_preemption()` then handles preemption. If the task is already running, the scheduler does not preempt. Otherwise, the scheduler chooses the core running the lowest-priority task among the busy cores of the set, where a core with a preemption request that it has not handled yet counts as running a task of the requested priority. A core that has finished its task and holds such a request counts as busy too: it takes the requested task first when it chooses its next task, so a task of a higher priority woken in the meantime replaces the request instead of waiting for the requested task. If the new task has a higher priority than that, the scheduler records the request for the core and sends an IPI to it. The IPI only tells the core to examine the run queues again: its handler dequeues the task that made the request, or the task at the head of the queue for that core if the former has left the queue, if that task has a higher priority than the running task at that time, and otherwise leaves the queue untouched. Against another EDF task, a higher priority means an earlier deadline. An EDF task preempts a task of a lower-priority scheduler whatever its deadline.
 
 An idle core in the set does not stop the preemption request. A sleeping core runs a queued task only after the primary CPU wakes it, so the request is sent anyway. Whichever core is first takes the task: if the idle core takes it, the handler on the other core finds nothing to do, and no task is preempted. Otherwise the preemption can be unneeded, and the preempted task waits for the primary CPU to wake a sleeping core. If the set of the preempted task holds no idle core, the preempted task waits for its own core while the idle core stays idle.
 
@@ -156,6 +207,14 @@ deadline for both ordering and the real deadline.
 
 A DAG wake without a released job or valid timing, or whose latest-finish key cannot be
 represented, falls back to its real deadline as the ordering key.
+
+### GEDF Scheduler
+
+The Global Earliest Deadline First (GEDF) scheduler is implemented in [gedf.rs](https://github.com/tier4/awkernel/blob/main/awkernel_async_lib/src/scheduler/gedf.rs). `SchedulerType::GEDF(relative_deadline)` orders tasks as `SchedulerType::EDF(relative_deadline, CpuSet::all())` does, and every worker core can run every task. GEDF is independent of the clustered schedulers: it has its own run queue without CPU affinity, and it can be enabled without EDF and LLFT. Its scheduler priority is lower than those of EDF and LLFT.
+
+The run queue is a `BinaryHeap<GEDFTask>` ordered by the absolute deadline, with the wake time as a tie-breaker. If the wake times are equal too, a sequence number keeps the order in which the tasks were pushed. The absolute deadline is `uptime + relative_deadline` for standalone tasks, and DAG tasks use `calculate_and_update_dag_deadline()`, as in EDF. A standalone task that has been preempted keeps its absolute deadline when it returns to the run queue, because it resumes the same job. The same deadline sets `PriorityInfo`, which becomes `MAX_TASK_PRIORITY - absolute_deadline`. An absolute deadline later than `MAX_TASK_PRIORITY` is clamped to it.
+
+A woken task is always pushed into the run queue, and `request_preemption()` then requests preemption among all cores, as in PrioritizedFIFO.
 
 ### PrioritizedFIFO Scheduler
 

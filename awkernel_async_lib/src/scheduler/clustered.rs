@@ -51,6 +51,13 @@ impl<O: ClusteredOrdering> Scheduler for ClusteredScheduler<O> {
             let mut info = task.info.lock(&mut node_inner);
             let wake_time = awkernel_lib::delay::uptime();
             let (absolute_deadline, ordering_time) = O::ready_priority(&info, wake_time);
+
+            // `PriorityInfo` cannot hold a later time. `get_next_if` and
+            // `get_claimed_if` derive the priority from the key, so the key
+            // is clamped too.
+            let absolute_deadline = absolute_deadline.min(MAX_TASK_PRIORITY);
+            let ordering_time = ordering_time.min(MAX_TASK_PRIORITY);
+
             task.priority
                 .update_priority_info(self.priority, MAX_TASK_PRIORITY - ordering_time);
             info.update_absolute_deadline(absolute_deadline);
@@ -262,5 +269,44 @@ impl<O: ClusteredOrdering> ClusteredScheduler<O> {
             priority: get_priority(&O::KIND),
             ordering: PhantomData,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::task::{get_task, spawn};
+
+    fn check_huge_deadlines(scheduler_type: impl Fn(u64) -> SchedulerType) {
+        // A clustered task needs a worker CPU, and the number of CPUs is 0 in
+        // the unit tests by default.
+        unsafe { awkernel_lib::cpu::set_num_cpu(2) };
+
+        for relative_deadline in [1 << 56, u64::MAX] {
+            let scheduler_type = scheduler_type(relative_deadline);
+            let id = spawn("huge deadline".into(), async { Ok(()) }, scheduler_type);
+            let task = get_task(id).unwrap();
+
+            assert_eq!(
+                task.priority.value(),
+                PriorityInfo::combine_priority(get_priority(&scheduler_type), 0)
+            );
+
+            let mut node = MCSNode::new();
+            let info = task.info.lock(&mut node);
+            assert_eq!(info.get_absolute_deadline(), Some(MAX_TASK_PRIORITY));
+        }
+    }
+
+    #[cfg(feature = "sched_edf")]
+    #[test]
+    fn huge_edf_deadlines_are_clamped() {
+        check_huge_deadlines(|deadline| SchedulerType::EDF(deadline, CpuSet::all()));
+    }
+
+    #[cfg(feature = "sched_llft")]
+    #[test]
+    fn huge_llft_deadlines_are_clamped() {
+        check_huge_deadlines(|deadline| SchedulerType::LLFT(deadline, CpuSet::all()));
     }
 }

@@ -147,6 +147,12 @@ pub struct TaskInfo {
     absolute_deadline: Option<u64>,
     need_sched: bool,
     panicked: bool,
+
+    /// Only the deadline-based schedulers read this.
+    #[cfg_attr(
+        not(any(feature = "sched_edf", feature = "sched_llft", feature = "sched_gedf")),
+        allow(dead_code)
+    )]
     pub(crate) dag_info: Option<DagInfo>,
 
     #[cfg(feature = "dvfs")]
@@ -294,13 +300,7 @@ impl Tasks {
                     } else {
                         masked
                     };
-                    scheduler_type = match scheduler_type {
-                        SchedulerType::EDF(deadline, _) => SchedulerType::EDF(deadline, normalized),
-                        SchedulerType::LLFT(deadline, _) => {
-                            SchedulerType::LLFT(deadline, normalized)
-                        }
-                        other => other,
-                    };
+                    scheduler_type = scheduler_type.with_cpu_set(normalized);
                     Some(normalized)
                 } else {
                     None
@@ -325,11 +325,9 @@ impl Tasks {
 
                 // Set the task priority.
                 // If the scheduler implements dynamic priority scheduling, the task priority will be updated later.
-                let task_priority = match scheduler_type {
-                    SchedulerType::PrioritizedFIFO(priority)
-                    | SchedulerType::PrioritizedRR(priority) => priority as u64,
-                    _ => MAX_TASK_PRIORITY,
-                };
+                let task_priority = scheduler_type
+                    .fixed_priority()
+                    .map_or(MAX_TASK_PRIORITY, u64::from);
 
                 let task = Task {
                     name,
@@ -350,13 +348,6 @@ impl Tasks {
                 // Check next candidate.
                 id += 1;
             }
-        }
-    }
-
-    #[inline(always)]
-    fn wake(&self, id: u32) {
-        if let Some(task) = self.id_to_task.get(&id) {
-            task.clone().wake();
         }
     }
 
@@ -449,7 +440,7 @@ pub fn inner_spawn(
     dag_info: Option<DagInfo>,
     #[cfg(feature = "dvfs")] freq: Option<u64>,
 ) -> u32 {
-    if let SchedulerType::PrioritizedFIFO(p) | SchedulerType::PrioritizedRR(p) = sched_type {
+    if let Some(p) = sched_type.fixed_priority() {
         if p > HIGHEST_PRIORITY {
             log::warn!(
                 "Task priority should be between 0 and {HIGHEST_PRIORITY}. It is addressed as {HIGHEST_PRIORITY}."
@@ -1498,9 +1489,11 @@ pub unsafe fn run() {
 /// Wake `task_id` up.
 #[inline(always)]
 pub fn wake(task_id: u32) {
-    let mut node = MCSNode::new();
-    let gurad = TASKS.lock(&mut node);
-    gurad.wake(task_id);
+    // The lock of `TASKS` must be released before the task is woken, because
+    // the schedulers lock `TASKS` again to examine the running tasks.
+    if let Some(task) = get_task(task_id) {
+        task.wake();
+    }
 }
 
 pub fn get_tasks() -> Vec<Arc<Task>> {
@@ -1755,5 +1748,93 @@ pub fn wake_workers() {
         if awkernel_lib::cpu::wake_cpu(i) {
             num_tasks -= 1;
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn poll_next_runnable_task() -> bool {
+    let Some(task) = get_next_task() else {
+        return false;
+    };
+
+    let cpu_id = awkernel_lib::cpu::cpu_id();
+    let w = waker_ref(&task);
+    let mut ctx = Context::from_waker(&w);
+
+    let result = {
+        let mut node = MCSNode::new();
+        let Some(mut guard) = task.future.try_lock(&mut node) else {
+            RUNNING[cpu_id].store(0, Ordering::Relaxed);
+            task.wake();
+            return true;
+        };
+
+        if guard.is_terminated() {
+            RUNNING[cpu_id].store(0, Ordering::Relaxed);
+            return true;
+        }
+
+        {
+            let mut node = MCSNode::new();
+            let info = task.info.lock(&mut node);
+            if matches!(info.state, State::Terminated | State::Panicked) {
+                RUNNING[cpu_id].store(0, Ordering::Relaxed);
+                return true;
+            }
+        }
+
+        guard.poll_unpin(&mut ctx)
+    };
+
+    let running_id = RUNNING[cpu_id].swap(0, Ordering::Relaxed);
+    assert_eq!(running_id, task.id);
+
+    let mut node = MCSNode::new();
+    let mut info = task.info.lock(&mut node);
+    match result {
+        Poll::Pending => {
+            if !matches!(info.state, State::Terminated | State::Panicked) {
+                info.state = State::Waiting;
+                if info.need_sched {
+                    info.need_sched = false;
+                    drop(info);
+                    task.clone().wake();
+                }
+            }
+        }
+        Poll::Ready(_) => {
+            info.state = State::Terminated;
+            drop(info);
+            let mut node = MCSNode::new();
+            let mut tasks = TASKS.lock(&mut node);
+            tasks.remove(task.id);
+        }
+    }
+
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn terminate_task_for_test(task_id: u32) {
+    let task = {
+        let mut node = MCSNode::new();
+        let mut tasks = TASKS.lock(&mut node);
+        let task = tasks.id_to_task.get(&task_id).cloned();
+        tasks.remove(task_id);
+        task
+    };
+
+    if let Some(task) = task {
+        {
+            let mut node = MCSNode::new();
+            let mut info = task.info.lock(&mut node);
+            info.state = State::Terminated;
+            info.need_sched = false;
+        }
+        // Drop the reactor future immediately so any pending `Sleep` cancels cleanly
+        // outside the sleep handler callback.
+        let mut node = MCSNode::new();
+        let mut future = task.future.lock(&mut node);
+        *future = futures::future::ready(Ok(())).boxed().fuse();
     }
 }

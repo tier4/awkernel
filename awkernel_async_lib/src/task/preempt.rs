@@ -232,8 +232,13 @@ unsafe fn do_preemption() {
             log::warn!("failed to create a worker thread.");
 
             // `next` does not run. `current_task` keeps running on this CPU,
-            // so revert the state of `next` and the running task ID.
-            // `next` had no preemption context, so it was `Runnable`.
+            // so revert the running task ID.
+            //
+            // The state of `next` becomes `Preempted` and not `Runnable`, as
+            // if it had been preempted before its first instruction: this wake
+            // resumes its job and releases no new one, so the scheduler must
+            // not postpone its deadline. `next` has no preemption context, so
+            // `run_main` polls it as it does a `Runnable` task.
             //
             // `next` has left the run queue, so it goes back to the tail of
             // its priority level. This happens only on this failure.
@@ -241,7 +246,7 @@ unsafe fn do_preemption() {
                 let mut node = MCSNode::new();
                 let mut task_info = next.info.lock(&mut node);
                 if task_info.state == super::State::Running {
-                    task_info.state = super::State::Runnable;
+                    task_info.state = super::State::Preempted;
                 }
             }
 

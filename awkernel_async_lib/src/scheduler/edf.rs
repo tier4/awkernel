@@ -20,7 +20,7 @@ impl ClusteredOrdering for Edf {
         };
         let deadline = match &info.dag_info {
             Some(dag_info) => calculate_and_update_dag_deadline(dag_info, wake_time, info.state),
-            None => wake_time + relative_deadline,
+            None => wake_time.saturating_add(relative_deadline),
         };
         (deadline, deadline)
     }

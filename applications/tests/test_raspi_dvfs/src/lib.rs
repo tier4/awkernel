@@ -44,19 +44,19 @@ pub async fn run() {
     spawn(
         "raspi frequency test".into(),
         test_frequency(),
-        SchedulerType::PrioritizedFIFO(0),
+        SchedulerType::system_service(),
     )
     .await;
     spawn(
         "raspi voltage test".into(),
         test_voltage(),
-        SchedulerType::PrioritizedFIFO(0),
+        SchedulerType::system_service(),
     )
     .await;
     spawn(
         "raspi temperature monitor".into(),
         test_temperature(),
-        SchedulerType::PrioritizedFIFO(0),
+        SchedulerType::system_service(),
     )
     .await;
 }

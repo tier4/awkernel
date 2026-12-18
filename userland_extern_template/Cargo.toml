@@ -35,7 +35,8 @@ default-features = false
 # Here, I will only use the basic awkernel services and the test_dvfs application
 path = "../userland"
 default-features = false
-features = ["test_dvfs"]
+# `sched_all` enables every scheduler. List `sched_*` features instead to select some.
+features = ["sched_all", "test_dvfs"]
 
 [dependencies.awkernel_async_lib]
 path = "../awkernel_async_lib"
