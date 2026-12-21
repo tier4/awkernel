@@ -22,3 +22,4 @@ default-features = false
 
 [features]
 perf = []
+dvfs = ["awkernel_async_lib/dvfs"]

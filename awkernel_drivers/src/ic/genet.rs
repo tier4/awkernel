@@ -473,7 +473,12 @@ pub fn attach(
         awkernel_lib::interrupt::register_handler(
             *irq,
             "genet".into(),
-            Box::new(|irq| {
+            Box::new(move |irq| {
+                // The interrupt is level-triggered, and its cause is cleared
+                // by the task that `net_interrupt()` wakes. Mask it until
+                // then, or this handler is called again and again, and the
+                // primary CPU cannot wake the workers. `intr()` unmasks it.
+                registers::INTRL2_CPU_SET_MASK.write(!0, base);
                 awkernel_lib::net::net_interrupt(irq);
             }),
         )
@@ -819,8 +824,9 @@ impl GenetInner {
     fn intr(&self) {
         let base = self.base_addr.as_usize();
 
-        let mut val = registers::INTRL2_CPU_STAT.read(base);
-        val &= !registers::INTRL2_CPU_STAT_MASK.read(base);
+        // The interrupt handler has masked the interrupts, so do not examine
+        // `INTRL2_CPU_STAT_MASK`.
+        let val = registers::INTRL2_CPU_STAT.read(base);
         registers::INTRL2_CPU_CLEAR.write(val, base);
 
         if val & registers::IRQ_RXDMA_DONE != 0 {
@@ -830,6 +836,17 @@ impl GenetInner {
         if val & registers::IRQ_TXDMA_DONE != 0 {
             self.txintr();
         }
+
+        // If another event has occurred after clearing the status, the
+        // interrupt is asserted again here.
+        self.unmask_intr();
+    }
+
+    fn unmask_intr(&self) {
+        registers::INTRL2_CPU_CLEAR_MASK.write(
+            registers::IRQ_TXDMA_DONE | registers::IRQ_RXDMA_DONE,
+            self.base_addr.as_usize(),
+        );
     }
 
     fn txintr(&self) {
@@ -875,8 +892,7 @@ impl GenetInner {
 
     fn enable_intr(&mut self) {
         let base = self.base_addr.as_usize();
-        registers::INTRL2_CPU_CLEAR_MASK
-            .write(registers::IRQ_TXDMA_DONE | registers::IRQ_RXDMA_DONE, base);
+        self.unmask_intr();
         registers::INTRL2_CPU_CLEAR.write(!0, base);
     }
 

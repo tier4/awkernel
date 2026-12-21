@@ -3,6 +3,12 @@ byte num_terminated = 0
 byte waking[TASK_NUM] = 0
 bool handling_interrupt[IR_HANDLER_NUM] = false
 
+// queued[task] is true from when the task is pushed to its run queue until the CPU that popped it marks it as Running (or discards it).
+bool queued[TASK_NUM] = false
+
+// handling_ipi[cpu] is true from when the preemption IPI is delivered to the CPU until the CPU clears its claim (or drops the IPI).
+bool handling_ipi[CPU_NUM] = false
+
 byte runnable_preempted_highest_priority = BYTE_MAX
 short running_lowest_priority = - BYTE_MAX
 

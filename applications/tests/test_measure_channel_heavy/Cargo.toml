@@ -10,6 +10,7 @@ log = "0.4"
 [dependencies.awkernel_async_lib]
 path = "../../../awkernel_async_lib"
 default-features = false
+features = ["sched_prioritized_rr"]
 
 [dependencies.awkernel_lib]
 path = "../../../awkernel_lib"

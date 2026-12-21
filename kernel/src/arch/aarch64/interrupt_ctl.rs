@@ -11,15 +11,17 @@ pub fn get_irq(irc_ctl: &str, interrupts: &[u64]) -> Option<u16> {
     }
 }
 
+/// Convert `interrupts` to the IRQ# of `BCM2835IntCtrl`, where IRQ #0 - #31 are
+/// for the mailbox.
 #[allow(dead_code)]
 fn get_irq_bcm2836(interrupts: &[u64]) -> Option<u16> {
     let int0 = interrupts.first()?;
     let int1 = interrupts.get(1)?;
 
     match int0 {
-        0 => Some(*int1 as u16),      // IRQ Basic
-        1 => Some(*int1 as u16),      // IRQ 1
-        2 => Some(*int1 as u16 + 32), // IRQ 2
+        0 => Some(*int1 as u16 + 32), // IRQ Basic
+        1 => Some(*int1 as u16 + 64), // IRQ 1
+        2 => Some(*int1 as u16 + 96), // IRQ 2
         _ => None,
     }
 }

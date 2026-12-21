@@ -1,0 +1,16 @@
+[package]
+name = "test_clustered_claim"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+log = "0.4"
+
+[dependencies.awkernel_async_lib]
+path = "../../../awkernel_async_lib"
+default-features = false
+features = ["sched_edf", "sched_prioritized_fifo"]
+
+[dependencies.awkernel_lib]
+path = "../../../awkernel_lib"
+default-features = false

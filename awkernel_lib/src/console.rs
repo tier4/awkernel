@@ -22,8 +22,11 @@ pub trait Console: Write + Send {
     /// Disable the reception interrupt.
     fn disable_recv_interrupt(&mut self);
 
-    /// Acknowledge to the reception interrupt.
-    fn acknowledge_recv_interrupt(&mut self);
+    /// Return a function that acknowledges the reception interrupt.
+    ///
+    /// The function is called by the interrupt handler without the lock of the
+    /// console, so it must be safe to call while another CPU uses the console.
+    fn recv_interrupt_acknowledger(&self) -> Box<dyn Fn() + Send + Sync>;
 
     /// Get IRQ#.
     fn irq_id(&self) -> u16;
@@ -204,14 +207,18 @@ pub fn disable_recv_interrupt() {
     }
 }
 
-/// Acknowledge to the reception interrupt.
-pub fn acknowledge_recv_interrupt() {
+/// Return a function that acknowledges the reception interrupt.
+///
+/// Call this before registering the interrupt handler, and call the returned
+/// function in the handler. The function does not lock the console. If it did,
+/// the handler would wait with interrupts disabled until another CPU finishes
+/// printing a whole string.
+pub fn recv_interrupt_acknowledger() -> Option<Box<dyn Fn() + Send + Sync>> {
     let mut node = MCSNode::new();
-    let mut c = CONSOLE.console.lock(&mut node);
-
-    if let Some(console) = c.as_mut() {
-        console.acknowledge_recv_interrupt();
-    }
+    let c = CONSOLE.console.lock(&mut node);
+    c.as_ref()
+        .as_ref()
+        .map(|console| console.recv_interrupt_acknowledger())
 }
 
 /// Get IRQ#.
