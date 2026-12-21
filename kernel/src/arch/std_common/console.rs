@@ -30,8 +30,8 @@ pub fn init() {
 }
 
 impl awkernel_lib::console::Console for Console {
-    fn acknowledge_recv_interrupt(&mut self) {
-        // TODO
+    fn recv_interrupt_acknowledger(&self) -> Box<dyn Fn() + Send + Sync> {
+        Box::new(|| ()) // TODO
     }
 
     fn enable(&mut self) {

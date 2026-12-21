@@ -37,10 +37,27 @@ default-features = false
 features = ["awkernel"]
 
 [features]
-default = []
+default = ["sched_all"]
+
+# Schedulers. A disabled scheduler is not compiled, and its variant of
+# `SchedulerType` does not exist. At least one of them must be enabled.
+sched_all = [
+    "sched_edf",
+    "sched_llft",
+    "sched_gedf",
+    "sched_prioritized_fifo",
+    "sched_prioritized_rr",
+]
+sched_edf = []
+sched_llft = []
+sched_gedf = []
+sched_prioritized_fifo = []
+sched_prioritized_rr = []
+
 std = ["awkernel_lib/std", "no_preempt"]
 no_preempt = []
 spinlock = ["awkernel_lib/spinlock"]
 clippy = []
 perf = []
 period-index-propagation = ["perf"]
+dvfs = []

@@ -69,8 +69,8 @@ impl Console for Uart {
         self.port.disable_interrupt();
     }
 
-    fn acknowledge_recv_interrupt(&mut self) {
-        // nothing to do
+    fn recv_interrupt_acknowledger(&self) -> Box<dyn Fn() + Send + Sync> {
+        Box::new(|| ()) // nothing to do
     }
 
     fn irq_id(&self) -> u16 {

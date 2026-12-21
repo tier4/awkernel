@@ -102,8 +102,8 @@ impl GICv2 {
         for i in 0..div_ceil(gic.max_it as usize, 4) {
             let base = gicd_base + i * 4;
 
-            if i < 8 {
-                // GICD_ITARGETSR0 to GICD_ITARGETSR7 are read-only.
+            // GICD_ITARGETSR0 to GICD_ITARGETSR7 are read-only.
+            if i >= 8 {
                 registers::GICD_ITARGETSR.write(0x01010101, base);
             }
 
@@ -197,13 +197,9 @@ impl GICv2 {
 pub type IRQNumber = u16;
 
 impl InterruptController for GICv2 {
-    fn enable_irq(&mut self, irq: u16) {
+    fn enable_irq(&mut self, irq: u16) -> Result<(), &'static str> {
         if irq > self.max_it {
-            log::warn!(
-                "GICv2: Failed to enable IRQ #{irq}, because it is greater than {}.",
-                self.max_it
-            );
-            return;
+            return Err("GICv2: the IRQ is greater than the maximum.");
         }
 
         let idx = irq >> 5;
@@ -212,18 +208,12 @@ impl InterruptController for GICv2 {
 
         registers::GICD_ISENABLER.write(mask, base);
 
-        let cpu_id = awkernel_lib::cpu::cpu_id();
-
-        log::info!("GICv2: IRQ #{irq} has been enabled on CPU#{cpu_id}.");
+        Ok(())
     }
 
-    fn disable_irq(&mut self, irq: u16) {
+    fn disable_irq(&mut self, irq: u16) -> Result<(), &'static str> {
         if irq > self.max_it {
-            log::warn!(
-                "GICv2: Failed to disable IRQ #{irq}, because it is greater than {}.",
-                self.max_it
-            );
-            return;
+            return Err("GICv2: the IRQ is greater than the maximum.");
         }
 
         let idx = irq >> 5;
@@ -232,14 +222,14 @@ impl InterruptController for GICv2 {
 
         registers::GICD_ICENABLER.write(mask, base);
 
-        log::info!("GICv2: IRQ #{irq} has been disabled.");
+        Ok(())
     }
 
     fn pending_irqs(&self) -> Box<dyn Iterator<Item = u16>> {
         Box::new(self.iter())
     }
 
-    fn init_non_primary(&mut self) {
+    fn init_non_primary(&mut self) -> Result<(), &'static str> {
         // Disable.
         registers::GICC_CTLR.write(registers::GiccCtlrNonSecure::empty(), self.gicc_base);
 
@@ -265,22 +255,30 @@ impl InterruptController for GICv2 {
 
         // Enable the CPU interface.
         registers::GICC_CTLR.write(registers::GiccCtlrNonSecure::ENABLE_GRP1, self.gicc_base);
+
+        Ok(())
     }
 
-    fn send_ipi(&mut self, irq: u16, cpu_id: u32) {
+    fn send_ipi(&mut self, irq: u16, cpu_id: u32) -> Result<(), &'static str> {
         let value =
             registers::GIDG_SGIR_TARGET_LIST | 1 << ((cpu_id & 0xff) + 16) | (irq as u32 & 0x0f);
         registers::GICD_SGIR.write(value, self.gicd_base);
+
+        Ok(())
     }
 
-    fn send_ipi_broadcast(&mut self, irq: u16) {
+    fn send_ipi_broadcast(&mut self, irq: u16) -> Result<(), &'static str> {
         let value = registers::GIDG_SGIR_TARGET_LIST | (0xff << 16) | (irq as u32 & 0x0f);
         registers::GICD_SGIR.write(value, self.gicd_base);
+
+        Ok(())
     }
 
-    fn send_ipi_broadcast_without_self(&mut self, irq: u16) {
+    fn send_ipi_broadcast_without_self(&mut self, irq: u16) -> Result<(), &'static str> {
         let value = registers::GIDG_SGIR_TARGET_ALL_EXCEPT_SELF | (irq as u32 & 0x0f);
         registers::GICD_SGIR.write(value, self.gicd_base);
+
+        Ok(())
     }
 
     fn irq_range(&self) -> (u16, u16) {

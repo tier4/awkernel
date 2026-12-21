@@ -18,6 +18,7 @@ default-features = false
 
 [dependencies.awkernel_async_lib]
 path = "../awkernel_async_lib"
+default-features = false
 
 [dependencies.awkernel_services]
 path = "../applications/awkernel_services"
@@ -86,13 +87,45 @@ optional = true
 path = "../applications/tests/test_voluntary_preemption"
 optional = true
 
+[dependencies.test_wake_irq_disabled]
+path = "../applications/tests/test_wake_irq_disabled"
+optional = true
+
+[dependencies.test_clustered_claim]
+path = "../applications/tests/test_clustered_claim"
+optional = true
+
 [dependencies.test_edf]
 path = "../applications/tests/test_edf"
 optional = true
 
+[dependencies.test_gedf]
+path = "../applications/tests/test_gedf"
+optional = true
+
+[dependencies.test_llft]
+path = "../applications/tests/test_llft"
+optional = true
+
+[dependencies.test_dvfs_task]
+path = "../applications/tests/test_dvfs_task"
+optional = true
+
 [features]
-default = []
+default = ["sched_all"]
+
+# Schedulers (forwarded to the `awkernel_async_lib` crate). To select some of
+# them, disable the default features. An application enables the schedulers that
+# it uses by itself.
+sched_all = ["awkernel_async_lib/sched_all"]
+sched_edf = ["awkernel_async_lib/sched_edf"]
+sched_llft = ["awkernel_async_lib/sched_llft"]
+sched_gedf = ["awkernel_async_lib/sched_gedf"]
+sched_prioritized_fifo = ["awkernel_async_lib/sched_prioritized_fifo"]
+sched_prioritized_rr = ["awkernel_async_lib/sched_prioritized_rr"]
+
 perf = ["awkernel/perf", "awkernel_services/perf"]
+dvfs = ["awkernel_async_lib/dvfs", "awkernel_services/dvfs"]
 
 # Kernel configuration (forwarded to the `awkernel` kernel crate)
 x86 = ["awkernel/x86"]
@@ -125,7 +158,12 @@ test_async_mutex = ["dep:test_async_mutex"]
 test_measure_channel = ["dep:test_measure_channel"]
 test_measure_channel_heavy = ["dep:test_measure_channel_heavy"]
 test_dag = ["dep:test_dag"]
-test_dvfs = ["dep:test_dvfs", "awkernel/dvfs"]
+test_dvfs = ["dep:test_dvfs", "dvfs"]
 test_raspi_dvfs = ["dep:test_raspi_dvfs"]
 test_voluntary_preemption = ["dep:test_voluntary_preemption"]
+test_wake_irq_disabled = ["dep:test_wake_irq_disabled"]
+test_clustered_claim = ["dep:test_clustered_claim"]
 test_edf = ["dep:test_edf"]
+test_gedf = ["dep:test_gedf"]
+test_llft = ["dep:test_llft"]
+test_dvfs_task = ["dep:test_dvfs_task", "dvfs"]

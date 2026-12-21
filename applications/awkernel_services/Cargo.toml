@@ -25,3 +25,4 @@ path = "../awkernel_display"
 
 [features]
 perf = ["awkernel_shell/perf"]
+dvfs = ["awkernel_async_lib/dvfs", "awkernel_shell/dvfs"]
