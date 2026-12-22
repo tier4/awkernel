@@ -125,7 +125,7 @@ sched_prioritized_fifo = ["awkernel_async_lib/sched_prioritized_fifo"]
 sched_prioritized_rr = ["awkernel_async_lib/sched_prioritized_rr"]
 
 perf = ["awkernel/perf", "awkernel_services/perf"]
-dvfs = ["awkernel_async_lib/dvfs", "awkernel_services/dvfs"]
+dvfs = ["awkernel/dvfs", "awkernel_async_lib/dvfs", "awkernel_services/dvfs"]
 
 # Kernel configuration (forwarded to the `awkernel` kernel crate)
 x86 = ["awkernel/x86"]

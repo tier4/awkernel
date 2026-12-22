@@ -19,4 +19,5 @@ imu_corrector = { path = "./imu_corrector", default-features = false }
 vehicle_velocity_converter = { path = "./vehicle_velocity_converter", default-features = false }
 gyro_odometer = { path = "./gyro_odometer", default-features = false }
 ekf_localizer = { path = "./ekf_localizer", default-features = false }
+crop_box_filter = { path = "./crop_box_filter", default-features = false }
 voxel_grid_downsample_filter = { path = "./voxel_grid_downsample_filter", default-features = false }
